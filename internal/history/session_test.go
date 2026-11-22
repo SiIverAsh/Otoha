@@ -189,3 +189,61 @@ func TestASMR18SegmentHistoryWaitsForFinalDuration(t *testing.T) {
 		t.Fatalf("history did not retain the segment name and relative offset: %+v, %v", entries, err)
 	}
 }
+
+func TestHistoryAndRecentUseTrackDisplayTitleWhenAvailable(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	service := NewService(store, config.Default(t.TempDir()))
+	const trackPath = "MP3/01.mp3"
+	wantByWork := map[string]string{
+		"RJ01000001": "Opening",
+		"RJ01000002": trackPath,
+	}
+	for workno, want := range wantByWork {
+		work := &dlsite.Metadata{Workno: workno, Title: workno, AgeCategory: dlsite.AgeGeneral}
+		if err := store.SaveMetadata(ctx, work, "", false); err != nil {
+			t.Fatal(err)
+		}
+		tracks := []db.RemoteTrackInput{{RelPath: trackPath, StreamURL: "https://example.test/01.mp3"}}
+		if err := store.SaveRemoteTracks(ctx, workno, tracks, ""); err != nil {
+			t.Fatal(err)
+		}
+		detail, err := store.GetWorkDetail(ctx, workno, 1)
+		if err != nil || len(detail.Tracks) != 1 {
+			t.Fatalf("expected one track for %s: %+v, %v", workno, detail, err)
+		}
+		heartbeat := HeartbeatRequest{UserID: 1, Workno: workno, TrackID: detail.Tracks[0].ID, ListenedDelta: 5}
+		if result, err := service.RecordHeartbeat(ctx, heartbeat); err != nil || !result.Recorded {
+			t.Fatalf("record %s: %+v, %v", workno, result, err)
+		}
+		if want != trackPath {
+			tracks[0].Title = want
+			if err := store.SaveRemoteTracks(ctx, workno, tracks, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	history, _, err := service.ListHistory(ctx, 1, "general", 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recent, err := service.ListRecent(ctx, 1, "general", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, entries := range map[string][]db.HistoryEntry{"history": history, "recent": recent} {
+		if len(entries) != len(wantByWork) {
+			t.Fatalf("%s returned %d entries, want %d", name, len(entries), len(wantByWork))
+		}
+		for _, entry := range entries {
+			if want := wantByWork[entry.Workno]; entry.TrackName != want {
+				t.Errorf("%s track label for %s = %q, want %q", name, entry.Workno, entry.TrackName, want)
+			}
+		}
+	}
+}

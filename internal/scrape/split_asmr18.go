@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"time"
 
 	"github.com/SiIverAsh/otoha/internal/asmr18"
 	"github.com/SiIverAsh/otoha/internal/config"
@@ -52,12 +51,7 @@ func SplitASMR18Tracks(ctx context.Context, store *db.Store, cfg *config.Config,
 	var sources asmr18SplitSources
 	if !opts.ChaptersOnly {
 		snap := cfg.Snapshot()
-		sources.dlsite, err = dlsite.NewClient(dlsite.ClientOptions{
-			BaseURL:     snap.DLsiteBaseURL,
-			UserAgent:   snap.ScraperUserAgent,
-			ProxyURL:    snap.ScraperProxy,
-			MinInterval: time.Duration(snap.ScraperIntervalSec * float64(time.Second)),
-		})
+		sources.dlsite, err = NewTrackListClient(&snap)
 		if err != nil {
 			return err
 		}
@@ -113,10 +107,8 @@ func SplitASMR18Tracks(ctx context.Context, store *db.Store, cfg *config.Config,
 }
 
 type asmr18SplitSources struct {
-	dlsite interface {
-		FetchTrackList(context.Context, string) ([]dlsite.TrackListEntry, error)
-	}
-	media interface {
+	dlsite dlsiteTrackListSource
+	media  interface {
 		ProbeMediaDuration(context.Context, string) (float64, error)
 	}
 }

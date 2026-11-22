@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/SiIverAsh/otoha/internal/asmrone"
@@ -150,19 +152,41 @@ func SaveSyncCheckpoint(cfg *config.Config, cp *AsmrOneSyncCheckpoint) error {
 	return os.Rename(tmp, p)
 }
 
-func NewAsmrOneClient(cfg *config.Config) (*asmrone.Client, error) {
+type asmrOneSource interface {
+	FetchWorksPage(context.Context, int, int, string, string, bool) ([]*dlsite.Metadata, asmrone.PaginationInfo, error)
+	FetchTracks(context.Context, int) (*asmrone.TracksBundle, error)
+}
+
+// AsmrOneClient shares upstream request limits across a single sync operation.
+type AsmrOneClient struct {
+	source           asmrOneSource
+	trackLists       dlsiteTrackListSource
+	trackListsPaused atomic.Bool
+}
+
+// NewAsmrOneClient opens the catalog and track-title clients for one sync.
+func NewAsmrOneClient(cfg *config.Config) (*AsmrOneClient, error) {
 	snap := cfg.Snapshot()
-	return asmrone.New(asmrone.Options{
+	source, err := asmrone.New(asmrone.Options{
 		BaseURLs:    snap.AsmrOneBaseURLs,
 		Locale:      snap.ScraperLocale,
 		UserAgent:   snap.ScraperUserAgent,
 		ProxyURL:    snap.ScraperProxy,
 		MinInterval: time.Duration(snap.AsmrOneIntervalSec * float64(time.Second)),
 	})
+	if err != nil {
+		return nil, err
+	}
+	trackLists, err := NewTrackListClient(&snap)
+	if err != nil {
+		return nil, err
+	}
+	return &AsmrOneClient{source: source, trackLists: trackLists}, nil
 }
 
-// SyncWorkRemoteTracks fetches GET /api/tracks/{id} for a single work and saves its audio tree + bonus attachments.
-func SyncWorkRemoteTracks(ctx context.Context, store *db.Store, client *asmrone.Client, workno string, asmrOneID int) (int, error) {
+// SyncWorkRemoteTracks stores one work's ASMR.one audio tree and attachments,
+// then enriches verified track titles.
+func SyncWorkRemoteTracks(ctx context.Context, store *db.Store, client *AsmrOneClient, workno string, asmrOneID int) (int, error) {
 	wno := dlsite.NormalizeWorkno(workno)
 	if wno == "" {
 		return 0, fmt.Errorf("invalid workno %q", workno)
@@ -175,7 +199,7 @@ func SyncWorkRemoteTracks(ctx context.Context, store *db.Store, client *asmrone.
 		return 0, fmt.Errorf("cannot derive numeric id for %s", wno)
 	}
 
-	bundle, err := client.FetchTracks(ctx, numID)
+	bundle, err := client.source.FetchTracks(ctx, numID)
 	if err != nil {
 		return 0, err
 	}
@@ -204,6 +228,17 @@ func SyncWorkRemoteTracks(ctx context.Context, store *db.Store, client *asmrone.
 
 	if err := store.SaveRemoteTracks(ctx, wno, inputs, attachJSON); err != nil {
 		return 0, err
+	}
+	if !client.trackListsPaused.Load() && len(inputs) > 1 {
+		const autoTrackTitleTimeout = 6 * time.Second
+		titleCtx, cancel := context.WithTimeout(ctx, autoTrackTitleTimeout)
+		defer cancel()
+		if _, err := EnrichAsmrOneTrackTitles(titleCtx, store, client.trackLists, wno, false); err != nil && ctx.Err() == nil {
+			if dlsite.IsTrackListAccessError(err) || errors.Is(err, context.DeadlineExceeded) {
+				client.trackListsPaused.Store(true)
+			}
+			slog.Warn("ASMR.one tracks saved; DLsite titles unavailable", "workno", wno, "error", err)
+		}
 	}
 	return len(inputs), nil
 }
@@ -279,7 +314,7 @@ func SyncAsmrOneCatalog(
 		}
 
 		page := cp.NextPage
-		items, pag, err := client.FetchWorksPage(ctx, page, cp.PageSize, cp.Order, cp.Sort, cp.SubtitleOnly)
+		items, pag, err := client.source.FetchWorksPage(ctx, page, cp.PageSize, cp.Order, cp.Sort, cp.SubtitleOnly)
 		if errors.Is(err, context.Canceled) || (errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil) {
 			_ = SaveSyncCheckpoint(cfg, cp)
 			return cp, ctx.Err()

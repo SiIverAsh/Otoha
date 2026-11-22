@@ -40,6 +40,8 @@ func Execute(args []string) error {
 		return runSplitASMR18(args[1:])
 	case "enrich-metadata":
 		return runEnrichMetadata(args[1:])
+	case "enrich-track-titles":
+		return runEnrichTrackTitles(args[1:])
 	case "sync-asmrone":
 		return runSyncAsmrOne(args[1:])
 	case "import-kikoeru":
@@ -69,6 +71,7 @@ Usage:
   otoha sync-asmr18 [--data ./data] [--proxy URL] [--dry-run] [--category allages] [work-page-urls...]
   otoha split-asmr18 [--data ./data] [--chapters-only] [--dry-run] [--max-works N] [RJ-numbers...]
   otoha enrich-metadata [--data ./data] [--all | --date-only] [--workers 4] [--rps 2] [RJ-numbers...]
+  otoha enrich-track-titles [--data ./data] [--source all|asmr18|asmrone] [--all | RJ-number]
   otoha sync-asmrone [--data ./data] [--page-size 100] [--max-pages 0] [--include-tracks]
   otoha reindex [--data ./data]
   otoha import-kikoeru --db <path/to/kikoeru.sqlite3> [--covers <dir>] [--root-map alias=path] [--dry-run] [--report <file>]

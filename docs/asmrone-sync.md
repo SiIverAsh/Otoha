@@ -45,6 +45,21 @@ Windows PowerShell 中将 `./otoha` 换成 `.\otoha.exe`。
 默认请求间隔为 0.5 秒，可用 `--interval 1` 调整，也可用 `--proxy socks5://127.0.0.1:1080` 临时指定代理。
 网页任务与播放使用服务端配置的 `scraper_proxy`，可通过 `OTOHA_PROXY` 环境变量覆盖。
 
+## 补全编号音轨的标题
+
+同步音轨时，Otoha 会检查只有编号的文件。
+同一组文件的编号和时长都与 DLsite 公开曲目表相符时，Otoha 会补全空白显示标题。
+已有库可用命令扫描尚未补名的音轨，保留文件路径和播放记录。
+可在服务运行时执行。
+
+```sh
+./otoha enrich-track-titles --data ./data RJ362053
+./otoha enrich-track-titles --data ./data --source asmrone --all
+```
+
+加上 `--dry-run` 可以先查看匹配的文件数量。
+默认同时检查 ASMR.one 和 ASMR18，可用 `--source asmrone` 限定为 ASMR.one。
+
 ## 续跑和核验
 
 - 断点保存在数据目录的 `cache/asmrone/sync_checkpoint.json`，其中 `next_page` 记录下次请求的页码。

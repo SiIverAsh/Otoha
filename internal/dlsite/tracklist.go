@@ -13,6 +13,7 @@ import (
 	"github.com/PuerkitoBio/goquery"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
+	"golang.org/x/text/width"
 )
 
 const (
@@ -20,13 +21,21 @@ const (
 	trackItemSelector  = "li.c-productContent__trackListItem"
 	trackTitleSelector = ".c-productContent__trackItemTitle"
 	trackTimeSelector  = ".c-productContent__trackItemTime"
-	trackTimeFormat    = `[0-9]{1,4}:(?:[0-5][0-9]:)?[0-5][0-9]`
+	trackTimeFormat    = `[0-9０-９]{1,4}[:：](?:[0-5０-５][0-9０-９][:：])?[0-5０-５][0-9０-９]`
+	trackNumberFormat  = `[0-9０-９]{1,3}`
+	trackNamePrefix    = `(?:トラック|(?i:track))[ \t　]*`
 )
 
 var (
-	trackDurationPattern = regexp.MustCompile(`^` + trackTimeFormat + `$`)
-	trackTextRowPattern  = regexp.MustCompile(`^([0-9]{1,3})[ .．、_　\t]*(\D.*)$`)
-	trackTextTimePattern = regexp.MustCompile(`(?:[(（]` + trackTimeFormat + `[)）]|` + trackTimeFormat + `)$`)
+	trackDurationPattern    = regexp.MustCompile(`^` + trackTimeFormat + `$`)
+	trackTextTimePattern    = regexp.MustCompile(`(?:[(（](?:SE(?:あり|なし)[/／])?` + trackTimeFormat + `[)）]|` + trackTimeFormat + `)$`)
+	trackOtherTimePattern   = regexp.MustCompile(trackTimeFormat)
+	trackApproximatePattern = regexp.MustCompile(`(?i)(?:約|およそ|\babout|\bapprox(?:\.|imately)?)$`)
+	trackTextRowPatterns    = [...]*regexp.Regexp{
+		regexp.MustCompile(`^(` + trackNumberFormat + `)[ .．、_　\t]*([^0-9０-９].*|)$`),
+		regexp.MustCompile(`^【[ \t　]*` + trackNamePrefix + `(` + trackNumberFormat + `)[ \t　]*】(.*)$`),
+		regexp.MustCompile(`^(?:★[ \t　]*)?` + trackNamePrefix + `(` + trackNumberFormat + `)[ .．、_　\t:：-]*([^0-9０-９].*|)$`),
+	}
 )
 
 // TrackListEntry is a track name and whole-second duration published on DLsite.
@@ -43,7 +52,9 @@ func (c *Client) FetchTrackList(ctx context.Context, workno string) ([]TrackList
 	if workno == "" {
 		return nil, errors.New("fetch DLsite track list requires a valid RJ number")
 	}
-	body, err := c.getWorkHTML(ctx, workno, "ja_jp")
+	body, err := c.getBytesWithStatusRetry(ctx, c.workHTMLURL(workno), FormatLocaleCookie("ja_jp"), func(status int) bool {
+		return isTransientHTTPStatus(status) && !isTrackListAccessStatus(status)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -53,10 +64,11 @@ func (c *Client) FetchTrackList(ctx context.Context, workno string) ([]TrackList
 // IsTrackListAccessError reports whether DLsite restricted the requests.
 func IsTrackListAccessError(err error) bool {
 	var response *httpStatusError
-	if !errors.As(err, &response) {
-		return false
-	}
-	switch response.StatusCode {
+	return errors.As(err, &response) && isTrackListAccessStatus(response.StatusCode)
+}
+
+func isTrackListAccessStatus(status int) bool {
+	switch status {
 	case http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable:
 		return true
 	default:
@@ -121,11 +133,11 @@ func parseNumberedTrackList(description *html.Node) []TrackListEntry {
 	var entries []TrackListEntry
 	firstNumber := 0
 	for line := range strings.SplitSeq(text.String(), "\n") {
-		row := trackTextRowPattern.FindStringSubmatch(strings.TrimSpace(line))
+		row := matchNumberedTrackLine(strings.TrimSpace(line))
 		if row == nil {
 			continue
 		}
-		number, _ := strconv.Atoi(row[1])
+		number, _ := strconv.Atoi(width.Fold.String(row[1]))
 		if len(entries) == 0 {
 			if number > 1 {
 				return nil
@@ -142,6 +154,15 @@ func parseNumberedTrackList(description *html.Node) []TrackListEntry {
 		entries = append(entries, entry)
 	}
 	return entries
+}
+
+func matchNumberedTrackLine(line string) []string {
+	for _, pattern := range trackTextRowPatterns {
+		if row := pattern.FindStringSubmatch(line); row != nil {
+			return row
+		}
+	}
+	return nil
 }
 
 func writeTrackListText(text *strings.Builder, node *html.Node) {
@@ -162,10 +183,20 @@ func parseNumberedTrack(label string) (TrackListEntry, bool) {
 	}
 	title := strings.TrimRight(strings.TrimSpace(label[:match[0]]), "・…")
 	title = strings.TrimSpace(title)
-	if title == "" || strings.TrimRight(title, "約~～〜-–－:：") != title {
+	if title == "" || strings.TrimRight(title, "~～〜-–－:：") != title {
 		return TrackListEntry{}, false
 	}
-	seconds := parseTrackDuration(strings.Trim(label[match[0]:], "()（）"))
+	if trackApproximatePattern.MatchString(title) {
+		return TrackListEntry{}, false
+	}
+	if trackOtherTimePattern.MatchString(title) {
+		return TrackListEntry{}, false
+	}
+	durationLabel := strings.Trim(label[match[0]:], "()（）")
+	if annotationEnd := strings.IndexAny(durationLabel, "/／"); annotationEnd >= 0 {
+		durationLabel = strings.TrimLeft(durationLabel[annotationEnd:], "/／")
+	}
+	seconds := parseTrackDuration(durationLabel)
 	return TrackListEntry{Title: title, DurationSeconds: seconds}, seconds > 0
 }
 
@@ -179,12 +210,16 @@ func isTrackListTotal(title string) bool {
 }
 
 func parseTrackDuration(label string) float64 {
+	label = width.Fold.String(label)
+	if strings.HasPrefix(label, "(") && strings.HasSuffix(label, ")") {
+		label = strings.TrimSpace(label[1 : len(label)-1])
+	}
 	if !trackDurationPattern.MatchString(label) {
 		return 0
 	}
 	seconds := 0
 	for component := range strings.SplitSeq(label, ":") {
-		// The pattern limits components to at most four ASCII digits.
+		// The pattern limits components to at most four digits.
 		value, _ := strconv.Atoi(component)
 		seconds = seconds*60 + value
 	}

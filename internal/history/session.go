@@ -324,7 +324,7 @@ func (s *Service) ListHistory(ctx context.Context, userID int64, ageMode string,
 	q := fmt.Sprintf(`
 		SELECT
 			lh.id, lh.user_id, lh.workno, w.title, COALESCE(w.circle_name, ''), COALESCE(w.age_category, 0),
-			COALESCE(lh.track_id, 0), COALESCE(CASE WHEN tr.source_track_id IS NOT NULL THEN tr.display_title ELSE tr.rel_path END, ''), COALESCE(tr.duration, 0),
+			COALESCE(lh.track_id, 0), COALESCE(NULLIF(tr.display_title, ''), tr.rel_path, ''), COALESCE(tr.duration, 0),
 			lh.started_at, lh.last_at, COALESCE(lh.position, 0), COALESCE(lh.listened, 0), COALESCE(lh.queue_ctx, '')
 		FROM listen_history lh
 		JOIN work w ON w.workno = lh.workno
@@ -369,7 +369,7 @@ func (s *Service) ListRecent(ctx context.Context, userID int64, ageMode string, 
 	q := fmt.Sprintf(`
 		SELECT
 			lh.id, lh.user_id, lh.workno, w.title, COALESCE(w.circle_name, ''), COALESCE(w.age_category, 0),
-			COALESCE(lh.track_id, 0), COALESCE(CASE WHEN tr.source_track_id IS NOT NULL THEN tr.display_title ELSE tr.rel_path END, ''), COALESCE(tr.duration, 0),
+			COALESCE(lh.track_id, 0), COALESCE(NULLIF(tr.display_title, ''), tr.rel_path, ''), COALESCE(tr.duration, 0),
 			lh.started_at, lh.last_at, COALESCE(lh.position, 0), COALESCE(lh.listened, 0), COALESCE(lh.queue_ctx, '')
 		FROM listen_history lh
 		JOIN (

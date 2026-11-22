@@ -186,6 +186,14 @@ func (e *httpStatusError) Error() string {
 }
 
 func (c *Client) getBytes(ctx context.Context, rawURL string, cookie string) ([]byte, error) {
+	return c.getBytesWithStatusRetry(ctx, rawURL, cookie, isTransientHTTPStatus)
+}
+
+func isTransientHTTPStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+}
+
+func (c *Client) getBytesWithStatusRetry(ctx context.Context, rawURL, cookie string, shouldRetryStatus func(int) bool) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= c.opts.MaxRetries; attempt++ {
 		if attempt > 0 {
@@ -231,7 +239,7 @@ func (c *Client) getBytes(ctx context.Context, rawURL string, cookie string) ([]
 		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 			return nil, ErrWorkNotFound
 		}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		if shouldRetryStatus(resp.StatusCode) {
 			lastErr = &httpStatusError{StatusCode: resp.StatusCode, URL: rawURL}
 			continue
 		}
@@ -389,16 +397,15 @@ func (c *Client) tryFallback(ctx context.Context, wno string) *Metadata {
 }
 
 func (c *Client) fetchHTML(ctx context.Context, workno, locale string) (*Metadata, error) {
-	body, err := c.getWorkHTML(ctx, workno, locale)
+	body, err := c.getBytes(ctx, c.workHTMLURL(workno), FormatLocaleCookie(locale))
 	if err != nil {
 		return nil, err
 	}
 	return ParseWorkHTML(body, workno)
 }
 
-func (c *Client) getWorkHTML(ctx context.Context, workno, locale string) ([]byte, error) {
-	u := fmt.Sprintf("%s/maniax/work/=/product_id/%s.html", c.opts.BaseURL, url.QueryEscape(workno))
-	return c.getBytes(ctx, u, FormatLocaleCookie(locale))
+func (c *Client) workHTMLURL(workno string) string {
+	return fmt.Sprintf("%s/maniax/work/=/product_id/%s.html", c.opts.BaseURL, url.QueryEscape(workno))
 }
 
 // DownloadCover downloads coverURL to <CoversDir>/<workno>.jpg if not already downloaded.

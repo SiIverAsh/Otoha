@@ -1355,8 +1355,8 @@ func saveRemoteTracksTx(ctx context.Context, tx *sql.Tx, wno string, storageID i
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO track (
 				workno, storage_id, work_rel, rel_path, size, duration, ord,
-				stream_url, download_url, stream_low_url, subtitle_url, remote_hash
-			) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				stream_url, download_url, stream_low_url, subtitle_url, remote_hash, display_title
+			) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(workno, storage_id, work_rel, rel_path) DO UPDATE SET
 				size           = excluded.size,
 				duration       = COALESCE(excluded.duration, track.duration),
@@ -1365,16 +1365,14 @@ func saveRemoteTracksTx(ctx context.Context, tx *sql.Tx, wno string, storageID i
 				download_url   = excluded.download_url,
 				stream_low_url = excluded.stream_low_url,
 				subtitle_url   = excluded.subtitle_url,
-				remote_hash    = excluded.remote_hash
-		`, wno, storageID, tr.RelPath, tr.Size, durArg, tr.Ord, tr.StreamURL, tr.DownloadURL, tr.StreamLowURL, tr.SubtitleURL, tr.RemoteHash); err != nil {
+				remote_hash    = excluded.remote_hash,
+				display_title  = COALESCE(NULLIF(excluded.display_title, ''), track.display_title)
+		`, wno, storageID, tr.RelPath, tr.Size, durArg, tr.Ord, tr.StreamURL, tr.DownloadURL, tr.StreamLowURL, tr.SubtitleURL, tr.RemoteHash, tr.Title); err != nil {
 			return err
 		}
 
 		var trackID int64
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM track WHERE workno=? AND storage_id=? AND work_rel='' AND rel_path=?`, wno, storageID, tr.RelPath).Scan(&trackID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE track SET display_title=? WHERE id=?`, tr.Title, trackID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM track_chapter WHERE track_id=?`, trackID); err != nil {
