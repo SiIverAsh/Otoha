@@ -667,6 +667,14 @@ button.search-suggestion:is(:hover, :active, [aria-selected="true"]) {
   animation: notification-enter 240ms var(--motion-ease) both;
 }
 
+.notification--error {
+  --accent: #842a44;
+  --accent-dim: #842a4426;
+  border: 0;
+  background: #fce4e8;
+  color: #6b2037;
+}
+
 .notification--leaving {
   pointer-events: none;
   animation: notification-exit 180ms ease-in both;
@@ -695,6 +703,10 @@ button.search-suggestion:is(:hover, :active, [aria-selected="true"]) {
   color: var(--muted);
   font-size: 18px;
   line-height: 1;
+}
+
+.notification--error :is(.notification-message, .notification-close) {
+  color: inherit;
 }
 
 .notification-close .icon {
