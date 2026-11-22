@@ -1978,7 +1978,7 @@ button.drawer-original-link {
 
 .player-dock {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 8px;
   width: min(352px, calc(100% - var(--player-left) - var(--player-right)));
@@ -2014,6 +2014,26 @@ button.drawer-original-link {
 
 .player-info {
   gap: 10px;
+}
+
+.player-work-details {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: inherit;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.player-work-details:enabled:hover {
+  color: var(--accent);
+}
+
+.player-work-details:disabled {
+  opacity: 1;
 }
 
 .player-cover {
@@ -2061,6 +2081,7 @@ button.drawer-original-link {
 .player-work-sub,
 .player-dock-title,
 .player-dock-track {
+  display: block;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

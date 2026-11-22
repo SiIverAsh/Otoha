@@ -428,6 +428,39 @@ test("reversing the queue drawer preserves its surfaces, focus order, and playba
   assert.equal(app.player.queue.length, 2);
 });
 
+test("the full and mini players link their cover and titles to the current work", async () => {
+  const app = createPlayer();
+  const detailButtons = () => Array.from(app.renderPlayerHTML().matchAll(
+    /<button\b[^>]*class="player-work-details"[^>]*>[\s\S]*?<\/button>/g,
+  ), ([button]) => button);
+
+  const idle = detailButtons();
+  assert.equal(idle.length, 2);
+  for (const button of idle) {
+    assert.match(button, /\sdisabled(?:\s|>)/);
+    assert.doesNotMatch(button, /data-action="open-work"/);
+  }
+
+  await app.playSavedQueue([firstTrack, secondTrack], 0);
+  const [bar, dock] = detailButtons();
+  for (const button of [bar, dock]) {
+    assert.match(button, /data-action="open-work"/);
+    assert.ok(button.includes(`data-workno="${firstTrack.workno}"`));
+    assert.ok(button.includes(`src="/api/cover/${firstTrack.workno}"`));
+    assert.doesNotMatch(button, /\sdisabled(?:\s|>)/);
+  }
+  assert.ok(bar.includes(firstTrack.title));
+  assert.ok(dock.includes(firstTrack.workTitle));
+
+  await app.playQueueIndex(1, 0);
+  app.audio.pause();
+  const switched = detailButtons();
+  assert.equal(switched.length, 2);
+  for (const button of switched) {
+    assert.ok(button.includes(`data-workno="${secondTrack.workno}"`));
+  }
+});
+
 test("the mini player shows the current work and an independent playback control", async () => {
   const preferences = new Map([["otoha.player-collapsed", "true"]]);
   const app = createPlayer(undefined, { preferences });

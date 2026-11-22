@@ -7,10 +7,13 @@ const source = readFileSync(new URL("../src/app.js", import.meta.url), "utf8")
   .replaceAll("\r\n", "\n")
   .replace(/^import \{[^}]*\} from "\.\/(?:library|dropdowns)\.js";\n/gm, "")
   .replace(/\nstartApp\(\);\s*$/, "");
-const navigationScript = new Script(`${source}
+const librarySource = readFileSync(new URL("../src/library.js", import.meta.url), "utf8")
+  .replace(/^export /gm, "");
+const navigationScript = new Script(`${librarySource}\n${source}
   render = recordRender;
   notify = failOnNotification;
-  ({ state, syncSidebarPresentation, captureDrawerInputs, restoreDrawerInputs });
+  ({ state, syncSidebarPresentation, captureDrawerInputs, restoreDrawerInputs,
+    renderFavoritesTab, renderPlayerHTML, setLibraryUser });
 `, { filename: "web/src/app.js" });
 
 function loadNavigation({
@@ -23,6 +26,7 @@ function loadNavigation({
 } = {}) {
   const documentListeners = new Map();
   const fragmentRequests = [];
+  const gets = [];
   const posts = [];
   let renderCount = 0;
   const drawerTarget = {
@@ -46,10 +50,10 @@ function loadNavigation({
     enhanceDropdowns() {},
     failOnNotification(message) { assert.fail(message); },
     async fetch(url, options) {
-      posts.push({ url, method: options.method, body: JSON.parse(options.body) });
+      if (options.method) posts.push({ url, method: options.method, body: JSON.parse(options.body) });
+      else gets.push(url);
       return { ok: true, json: async () => responses.get(url) ?? {} };
     },
-    handleLibraryAction: () => false,
     localStorage: {
       getItem: (key) => preferences.get(key) ?? null,
       setItem: (key, value) => preferences.set(key, value),
@@ -91,6 +95,7 @@ function loadNavigation({
   return {
     ...navigation,
     fragmentRequests,
+    gets,
     posts,
     get renderCount() { return renderCount; },
     clickOn,
@@ -191,6 +196,55 @@ test("local work links open the drawer fragment, and an external link preserves 
   assert.equal(navigation.state.detail.workno, original.workno);
   assert.equal(navigation.fragmentRequests.length, 1);
   assert.deepEqual(navigation.posts, []);
+});
+
+test("the player saves and removes a favorite using the matching open work details", async () => {
+  const work = { workno: "RJ000001", title: "夜雨", age_category: 1, vas: ["声优"] };
+  const preferences = new Map();
+  const navigation = loadNavigation({ preferences });
+  navigation.setLibraryUser({ id: 101 });
+  navigation.state.detail = work;
+  navigation.state.player.workno = work.workno;
+  const storedFavorites = () => JSON.parse(preferences.get("otoha.library.v1.101")).favorites;
+
+  await navigation.click("toggle-favorite", { workno: work.workno });
+
+  assert.deepEqual(storedFavorites(), [{ ...work, tags: [] }]);
+  assert.match(navigation.renderFavoritesTab(), /夜雨/);
+  assert.match(navigation.renderPlayerHTML(), /data-action="toggle-favorite"[^>]*aria-pressed="true"/);
+
+  await navigation.click("toggle-favorite", { workno: work.workno });
+
+  assert.deepEqual(storedFavorites(), []);
+  assert.match(navigation.renderFavoritesTab(), /还没有收藏/);
+  assert.match(navigation.renderPlayerHTML(), /data-action="toggle-favorite"[^>]*aria-pressed="false"/);
+  assert.equal(navigation.renderCount, 2);
+  assert.deepEqual(navigation.gets, []);
+});
+
+test("repeated player favorite clicks save the requested work while its details load", async () => {
+  const work = { workno: "RJ000001", title: "夜雨", age_category: 1 };
+  const otherWork = { workno: "RJ000002", title: "潮声" };
+  const path = `/api/works/${work.workno}?skip_remote_tracks=1`;
+  const detail = Promise.withResolvers();
+  const preferences = new Map();
+  const responses = new Map([[path, detail.promise]]);
+  const navigation = loadNavigation({ preferences, responses });
+  navigation.setLibraryUser({ id: 101 });
+  navigation.state.detail = otherWork;
+  navigation.state.player.workno = work.workno;
+
+  const saving = navigation.click("toggle-favorite", { workno: work.workno });
+  const retrying = navigation.click("toggle-favorite", { workno: work.workno });
+  navigation.state.player.workno = otherWork.workno;
+  detail.resolve(work);
+  await Promise.all([saving, retrying]);
+
+  assert.deepEqual(navigation.gets, [path]);
+  const { favorites } = JSON.parse(preferences.get("otoha.library.v1.101"));
+  assert.deepEqual(favorites, [{ ...work, vas: [], tags: [] }]);
+  assert.equal(navigation.state.detail, otherWork);
+  assert.deepEqual(navigation.fragmentRequests, []);
 });
 
 test("a drawer tag resets pagination and keeps the drawer while navigating from works or favorites", async () => {

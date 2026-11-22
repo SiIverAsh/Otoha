@@ -1291,6 +1291,9 @@ function renderPlayerHTML() {
   const cover = p.workno
     ? `<img src="/api/cover/${encodeURIComponent(p.workno)}" alt="" />`
     : icon("headphones");
+  const workDetailsAttrs = p.workno
+    ? `data-action="open-work" data-workno="${esc(p.workno)}" aria-controls="drawer-region" title="查看作品详情"`
+    : "disabled";
   const credit = p.workVas.join(" / ") || p.workTitle;
   const subtitle = p.error || (p.showSubtitles ? p.activeSubtitle : "");
   const favorite = Boolean(p.workno && isFavorite(p.workno));
@@ -1301,13 +1304,13 @@ function renderPlayerHTML() {
     <div class="player-shell">
       <footer class="player-bar" id="player-bar" aria-label="播放器" aria-hidden="${collapsed}" ${collapsed ? "inert" : ""}>
         <div class="player-info">
-          <div class="player-cover">
-            ${cover}
-          </div>
-          <div class="player-track-meta">
-            <div class="player-track-title" title="${esc(title)}">${esc(title)}</div>
-            ${credit ? `<div class="player-work-sub" title="${esc(credit)}">${esc(credit)}</div>` : ""}
-          </div>
+          <button type="button" class="player-work-details" ${workDetailsAttrs}>
+            <span class="player-cover">${cover}</span>
+            <span class="player-track-meta">
+              <span class="player-track-title" title="${esc(title)}">${esc(title)}</span>
+              ${credit ? `<span class="player-work-sub" title="${esc(credit)}">${esc(credit)}</span>` : ""}
+            </span>
+          </button>
           ${renderPlayerButton("toggle-favorite", "heart", favorite ? "移出收藏" : "收藏作品",
             `data-workno="${esc(p.workno)}" aria-pressed="${favorite}" ${p.workno ? "" : "disabled"}`)}
         </div>
@@ -1343,11 +1346,13 @@ function renderPlayerHTML() {
       </footer>
       <aside id="player-dock" class="player-dock" aria-label="迷你播放器"
         aria-hidden="${!collapsed}" ${collapsed ? "" : "inert"}>
-        <div class="player-cover">${cover}</div>
-        <div class="player-dock-meta">
-          <div class="player-dock-title" title="${esc(dockTitle)}">${esc(dockTitle)}</div>
-          ${p.track && title !== dockTitle ? `<div class="player-dock-track" title="${esc(title)}">${esc(title)}</div>` : ""}
-        </div>
+        <button type="button" class="player-work-details" ${workDetailsAttrs}>
+          <span class="player-cover">${cover}</span>
+          <span class="player-dock-meta">
+            <span class="player-dock-title" title="${esc(dockTitle)}">${esc(dockTitle)}</span>
+            ${p.track && title !== dockTitle ? `<span class="player-dock-track" title="${esc(title)}">${esc(title)}</span>` : ""}
+          </span>
+        </button>
         ${renderPlayerButton("player-toggle", p.playing ? "pause" : "play", p.playing ? "暂停" : "播放",
           `id="player-dock-toggle" ${p.track ? "" : "disabled"}`, "player-dock-toggle")}
         ${renderPlayerButton("toggle-player-collapse", "chevron-up", "展开播放栏",
@@ -1876,6 +1881,8 @@ function isWorkDrawerBackground(target) {
     !target.closest(".drawer, .dropdown, .search-box, button, a, input, select, textarea, label, summary, [contenteditable]");
 }
 
+const pendingFavoriteDetails = new Set();
+
 document.addEventListener("click", async (e) => {
   if (!e.target.closest("#search-form")) searchSuggestions?.close();
   if (e.target.closest("a.dlsite-link")) return;
@@ -1937,10 +1944,18 @@ document.addEventListener("click", async (e) => {
       }
       case "toggle-favorite": {
         const workno = target.dataset.workno;
-        const work = target.dataset.work
+        if (!workno || pendingFavoriteDetails.has(workno)) break;
+        let work = target.dataset.work
           ? JSON.parse(target.dataset.work)
           : getFavorites().find((favorite) => favorite.workno === workno);
-        if (!work) return;
+        if (!work && state.detail?.workno === workno) work = state.detail;
+        if (!work) {
+          pendingFavoriteDetails.add(workno);
+          work = await api(`/api/works/${encodeURIComponent(workno)}?skip_remote_tracks=1`)
+            .finally(() => pendingFavoriteDetails.delete(workno));
+          if (work?.workno !== workno) throw new Error("无法读取要收藏的作品");
+          if (isFavorite(workno)) break;
+        }
         toggleFavorite(work);
         render();
         break;
