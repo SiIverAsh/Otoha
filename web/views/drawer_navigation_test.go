@@ -70,6 +70,33 @@ func TestDrawerExplicitSaveAndNonHLSFolders(t *testing.T) {
 	}
 }
 
+func TestDrawerShowsOneTrackSyncActionRegardlessOfSources(t *testing.T) {
+	const asmr18URL = "https://asmr18.fans/allages/rj000001/"
+	for _, testCase := range []struct {
+		name   string
+		detail db.WorkDetail
+	}{
+		{name: "unbound work"},
+		{name: "ASMR18 only", detail: db.WorkDetail{ASMR18SourceURL: asmr18URL}},
+		{
+			name:   "dual source",
+			detail: db.WorkDetail{ASMR18SourceURL: asmr18URL, Work: db.Work{AsmrOneID: 1}},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			testCase.detail.Workno = "RJ000001"
+			document := renderDrawerForNavigation(t, &testCase.detail)
+			button := document.Find("button[data-action=sync-work-tracks]")
+			if button.Length() != 1 || strings.TrimSpace(button.Text()) != "同步音轨" {
+				t.Fatalf("expected one sync button, found %d with text %q", button.Length(), button.Text())
+			}
+			if source, exists := button.Attr("data-source"); exists {
+				t.Fatalf("sync button should use the active browse context, found hardcoded source %q", source)
+			}
+		})
+	}
+}
+
 func renderDrawerForNavigation(t *testing.T, detail *db.WorkDetail) *goquery.Document {
 	t.Helper()
 	var result strings.Builder

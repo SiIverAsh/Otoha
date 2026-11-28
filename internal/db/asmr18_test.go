@@ -187,6 +187,16 @@ func TestASMR18PreservesLocalPriorityAndStorage(t *testing.T) {
 	if err != nil || len(d.Tracks) != 1 || d.Tracks[0].IsRemote {
 		t.Fatalf("local priority lost: %+v %v", d, err)
 	}
+	if d.HasAsmrOneTracks {
+		t.Fatal("ASMR18 was classified as ASMR.one")
+	}
+	if err := s.SaveRemoteTracks(ctx, "RJ123456", []RemoteTrackInput{{RelPath: "remote.mp3", StreamURL: "https://example.test/remote.mp3"}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	d, err = s.GetWorkDetail(ctx, "RJ123456", 1)
+	if err != nil || !d.HasAsmrOneTracks || len(d.Tracks) != 1 || d.Tracks[0].IsRemote {
+		t.Fatalf("missing ASMR.one source or local priority: %+v %v", d, err)
+	}
 	conflict, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)

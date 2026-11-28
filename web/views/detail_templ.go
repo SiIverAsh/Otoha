@@ -265,7 +265,7 @@ func WorkDrawer(detail *db.WorkDetail, payload string, editing bool) templ.Compo
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "<button type=\"button\" data-action=\"sync-work-tracks\" title=\"从 asmr.one 同步远端音轨树与字幕\">同步音轨</button> <button type=\"button\" data-action=\"toggle-edit-meta\" aria-expanded=\"")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "<button type=\"button\" data-action=\"sync-work-tracks\" title=\"同步或补全音轨\">同步音轨</button> <button type=\"button\" data-action=\"toggle-edit-meta\" aria-expanded=\"")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}

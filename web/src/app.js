@@ -2122,8 +2122,14 @@ document.addEventListener("click", async (e) => {
         if (!state.detail) return;
         const { workno } = state.detail;
         const requestId = drawerRequestId;
-        const operation = act === "scrape-work" ? "scrape" : "sync-tracks";
-        await api(`/api/works/${encodeURIComponent(workno)}/${operation}`, { method: "POST" });
+        const syncingTracks = act === "sync-work-tracks";
+        const source = syncingTracks && state.tab === "works"
+          ? new URLSearchParams(state.browseQuery).get("source")
+          : null;
+        const sourceQuery = source === "asmr18" || source === "asmrone" ? `?source=${source}` : "";
+        const operation = syncingTracks ? `sync-tracks${sourceQuery}` : "scrape";
+        const result = await api(`/api/works/${encodeURIComponent(workno)}/${operation}`, { method: "POST" });
+        if (syncingTracks && result?.sync_message) notify(result.sync_message);
         if (isCurrentWorkDrawer(workno, requestId)) await openWorkDrawer(workno);
         await refreshWorks();
         break;

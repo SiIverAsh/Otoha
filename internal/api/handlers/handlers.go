@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -368,8 +369,8 @@ func (a *API) loadWorkDetail(r *http.Request) (*db.WorkDetail, error) {
 		return nil, err
 	}
 
-	// Lazy-load remote tracks from asmr.one on first open if work has 0 local/cached tracks
-	if len(detail.Tracks) == 0 && a.Cfg.Snapshot().AsmrOneEnabled && r.URL.Query().Get("skip_remote_tracks") != "1" {
+	// Keep ASMR.one discovery for works without a saved ASMR18 source.
+	if len(detail.Tracks) == 0 && detail.ASMR18SourceURL == "" && a.Cfg.Snapshot().AsmrOneEnabled && r.URL.Query().Get("skip_remote_tracks") != "1" {
 		if asmrClient, cErr := scrape.NewAsmrOneClient(a.Cfg); cErr == nil {
 			if n, trErr := scrape.SyncWorkRemoteTracks(ctx, a.Store, asmrClient, detail.Workno, detail.AsmrOneID); trErr == nil && n > 0 {
 				if refreshed, rErr := a.Store.GetWorkDetail(ctx, workno, user.ID); rErr == nil {
@@ -407,28 +408,105 @@ func (a *API) loadWorkDetail(r *http.Request) (*db.WorkDetail, error) {
 }
 
 func (a *API) SyncWorkTracks(w http.ResponseWriter, r *http.Request) {
-	user := UserFromContext(r.Context())
+	ctx := r.Context()
+	user := UserFromContext(ctx)
 	workno := dlsite.NormalizeWorkno(r.PathValue("workno"))
 	if workno == "" {
 		writeErr(w, http.StatusBadRequest, "invalid workno")
 		return
 	}
-	detail, err := a.Store.GetWorkDetail(r.Context(), workno, user.ID)
-	if err != nil {
+	detail, err := a.Store.GetWorkDetail(ctx, workno, user.ID)
+	if errors.Is(err, db.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "work not found")
 		return
 	}
-	asmrClient, err := scrape.NewAsmrOneClient(a.Cfg)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if _, err := scrape.SyncWorkRemoteTracks(r.Context(), a.Store, asmrClient, workno, detail.AsmrOneID); err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+
+	source, valid := parseWorkSource(r.URL.Query().Get("source"))
+	if !valid {
+		writeErr(w, http.StatusBadRequest, "无效的音源，请指定 asmr18 或 asmrone")
 		return
 	}
-	refreshed, _ := a.Store.GetWorkDetail(r.Context(), workno, user.ID)
-	writeJSON(w, http.StatusOK, refreshed)
+	switch {
+	case detail.ASMR18SourceURL == "":
+		source = db.ASMRoneSource
+	case !detail.CanSyncAsmrOne():
+		source = db.ASMR18Source
+	case source == db.AllWorkSources:
+		// A catalog ID alone does not establish an ASMR.one playback source.
+		source = db.ASMR18Source
+		if detail.HasAsmrOneTracks {
+			source = db.ASMRoneSource
+		}
+	}
+
+	var message string
+	if source == db.ASMR18Source {
+		message, err = a.syncASMR18WorkTracks(ctx, detail)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+	} else {
+		asmrClient, err := scrape.NewAsmrOneClient(a.Cfg)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_, err = scrape.SyncWorkRemoteTracks(ctx, a.Store, asmrClient, workno, detail.AsmrOneID)
+		if errors.Is(err, dlsite.ErrWorkNotFound) {
+			writeErr(w, http.StatusNotFound, "ASMR.one 暂无此作品的音轨")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+	}
+	refreshed, err := a.Store.GetWorkDetail(ctx, workno, user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		*db.WorkDetail
+		SyncMessage string `json:"sync_message,omitempty"`
+	}{WorkDetail: refreshed, SyncMessage: message})
+}
+
+func (a *API) syncASMR18WorkTracks(ctx context.Context, detail *db.WorkDetail) (string, error) {
+	_, err := scrape.SyncASMR18(ctx, a.Store, a.Search, a.Cfg, scrape.ASMR18Options{
+		URLs: []string{detail.ASMR18SourceURL}, Refresh: true,
+	}, nil)
+	if err != nil {
+		return "", fmt.Errorf("ASMR18 音轨同步失败，%w", err)
+	}
+
+	const trackCheckTimeout = 10 * time.Second
+	checkCtx, cancel := context.WithTimeout(ctx, trackCheckTimeout)
+	defer cancel()
+	var checked bool
+	var splitTracks int
+	err = scrape.SplitASMR18Tracks(checkCtx, a.Store, a.Cfg, scrape.ASMR18SplitOptions{
+		Worknos: []string{detail.Workno},
+	}, func(result scrape.ASMR18SplitResult) {
+		checked = true
+		splitTracks += len(result.Segments)
+	})
+	switch {
+	case err != nil:
+		slog.WarnContext(ctx, "could not verify ASMR18 track boundaries", "workno", detail.Workno, "error", err)
+		return "已同步 ASMR18 音轨，暂时无法核对分轨时间。", nil
+	case splitTracks > 0:
+		return fmt.Sprintf("已同步 ASMR18 音轨并生成 %d 条分轨。", splitTracks), nil
+	case checked:
+		return "已同步 ASMR18 音轨，未找到与播放源吻合的分轨时间。", nil
+	default:
+		return "已同步 ASMR18 音轨。", nil
+	}
 }
 
 func annotateTreeSubtitles(nodes []*db.TrackTreeNode, subMap map[int64]bool) {

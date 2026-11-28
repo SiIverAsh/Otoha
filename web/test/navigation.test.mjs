@@ -306,6 +306,48 @@ test("drawer saves post explicit fields and refresh the same work with draft pre
   }
 });
 
+test("track sync uses the active catalog source and refreshes the drawer and catalog", async () => {
+  const work = { workno: "RJ000001", tracks: [{ id: 1, title: "曲目" }] };
+  const apiPath = `/api/works/${work.workno}/sync-tracks`;
+  const drawerPath = `/ui/works/${work.workno}`;
+  const search = "?source=asmr18";
+  const message = "已从 DLsite 核对并补全音轨";
+  const notifications = [];
+  const responses = new Map([[apiPath + search, { sync_message: message }]]);
+  const navigation = loadNavigation({
+    drawers: new Map([[drawerPath, work]]),
+    responses,
+    search,
+    onNotification: (text) => notifications.push(text),
+  });
+  navigation.state.detail = { workno: work.workno };
+  navigation.state.browseQuery = search;
+
+  await navigation.click("sync-work-tracks");
+
+  assert.deepEqual(navigation.posts, [{ url: apiPath + search, method: "POST", body: undefined }]);
+  assert.deepEqual(navigation.fragmentRequests.map(({ path }) => path), [drawerPath, "/" + search]);
+  assert.equal(navigation.state.detail.tracks[0].title, "曲目");
+  assert.deepEqual(notifications, [message]);
+});
+
+test("track sync leaves provider selection to the server unless a catalog source is active", async () => {
+  const work = { workno: "RJ000001" };
+  const apiPath = `/api/works/${work.workno}/sync-tracks`;
+  const drawers = new Map([[`/ui/works/${work.workno}`, work]]);
+  for (const [tab, search, expectedQuery] of [
+    ["works", "?source=asmrone", "?source=asmrone"],
+    ["works", "?source=all", ""],
+    ["works", "", ""],
+    ["favorites", "?source=asmr18", ""],
+  ]) {
+    const navigation = loadNavigation({ drawers, search });
+    Object.assign(navigation.state, { tab, detail: work, browseQuery: search });
+    await navigation.click("sync-work-tracks");
+    assert.equal(navigation.posts[0].url, apiPath + expectedQuery);
+  }
+});
+
 test("one-click incremental sync starts a single background task", async () => {
   const url = "/api/sources/sync-incremental";
   const responses = new Map([[url, { started: true }]]);

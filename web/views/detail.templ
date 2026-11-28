@@ -53,7 +53,7 @@ templ WorkDrawer(detail *db.WorkDetail, payload string, editing bool) {
 			</span>
 			<div class="drawer-actions">
 				@FavoriteButton(detail.Work, "icon-button")
-				<button type="button" data-action="sync-work-tracks" title="从 asmr.one 同步远端音轨树与字幕">同步音轨</button>
+				<button type="button" data-action="sync-work-tracks" title="同步或补全音轨">同步音轨</button>
 				<button type="button" data-action="toggle-edit-meta" aria-expanded={ fmt.Sprint(editing) }>
 					if editing {
 						取消编辑

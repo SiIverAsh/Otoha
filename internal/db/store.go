@@ -132,7 +132,8 @@ type OriginalWork struct {
 }
 
 type WorkDetail struct {
-	ASMR18SourceURL string `json:"asmr18_source_url,omitempty"`
+	ASMR18SourceURL  string `json:"asmr18_source_url,omitempty"`
+	HasAsmrOneTracks bool   `json:"-"`
 	Work
 	OriginalWork         *OriginalWork    `json:"original_work,omitempty"`
 	SourceType           string           `json:"source_type,omitempty"`
@@ -150,6 +151,12 @@ type WorkDetail struct {
 	Tracks               []Track          `json:"tracks"`
 	Tree                 []*TrackTreeNode `json:"tree"`
 	State                *UserState       `json:"state,omitempty"`
+}
+
+// CanSyncAsmrOne reports whether ASMR.one sync is available for this work.
+// Works without an ASMR18 binding can still be looked up by their RJ number.
+func (d *WorkDetail) CanSyncAsmrOne() bool {
+	return d.ASMR18SourceURL == "" || d.AsmrOneID > 0 || d.HasAsmrOneTracks
 }
 
 type Storage struct {
@@ -1120,7 +1127,9 @@ func (s *Store) GetWorkDetail(ctx context.Context, workno string, userID int64) 
 			trRows.Close()
 			return nil, err
 		}
-		tr.IsRemote = stKind == "asmrone" || tr.StreamURL != ""
+		isAsmrOne := stKind == "asmrone"
+		d.HasAsmrOneTracks = d.HasAsmrOneTracks || isAsmrOne
+		tr.IsRemote = isAsmrOne || tr.StreamURL != ""
 		if !tr.IsRemote {
 			hasLocalTracks = true
 		}
