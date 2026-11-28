@@ -156,6 +156,14 @@ templ Settings(page SettingsPage) {
 		@settingsPreferences(page.Config)
 		<section class="settings-panel" aria-labelledby="settings-library">
 			<h2 id="settings-library">媒体库管理</h2>
+			if page.CanAdmin {
+				<div class="settings-fields settings-panel-body">
+					<div class="settings-actions">
+						<button class="primary" type="button" data-action="sync-sources-incremental">一键增量同步</button>
+					</div>
+					<p class="settings-note">只同步 ASMR.one 和 ASMR18 的新作品与音轨。</p>
+				</div>
+			}
 			@settingsStorage(page.Storages)
 			<details class="settings-section" id="settings-asmrone">
 				<summary>ASMR.one 同步</summary>

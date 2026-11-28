@@ -681,10 +681,7 @@ func workScopeCondition(ageMode string, source WorkSource) string {
 	ageCondition := buildAgeCondition("w", ageMode)
 	switch source {
 	case ASMRoneSource:
-		return ageCondition + ` AND (w.asmrone_id > 0 OR EXISTS (
-			SELECT 1 FROM track tr JOIN storage st ON st.id = tr.storage_id
-			WHERE tr.workno = w.workno AND st.kind = 'asmrone'
-		))`
+		return ageCondition + " AND " + asmrOneSourceCondition
 	case ASMR18Source:
 		return ageCondition + ` AND EXISTS (
 			SELECT 1 FROM asmr18_work aw WHERE aw.workno = w.workno

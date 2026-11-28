@@ -163,6 +163,36 @@ func (e *Engine) IndexWorkBatch(docs []db.SearchDocument) error {
 	return idx.Batch(batch)
 }
 
+// MissingWorknos returns requested works that are not present in the search
+// index. When the engine falls back to SQLite, no repair is needed here.
+func (e *Engine) MissingWorknos(ctx context.Context, worknos []string) ([]string, error) {
+	if len(worknos) == 0 {
+		return nil, nil
+	}
+	e.mu.RLock()
+	idx, degraded := e.idx, e.degraded
+	e.mu.RUnlock()
+	if degraded || idx == nil {
+		return nil, nil
+	}
+	req := bleve.NewSearchRequestOptions(bleve.NewDocIDQuery(worknos), len(worknos), 0, false)
+	result, err := idx.SearchInContext(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("look up indexed works: %w", err)
+	}
+	indexed := make(map[string]bool, len(result.Hits))
+	for _, hit := range result.Hits {
+		indexed[hit.ID] = true
+	}
+	var missing []string
+	for _, workno := range worknos {
+		if !indexed[workno] {
+			missing = append(missing, workno)
+		}
+	}
+	return missing, nil
+}
+
 // DeleteWork removes a work from Bleve.
 func (e *Engine) DeleteWork(workno string) error {
 	e.mu.RLock()

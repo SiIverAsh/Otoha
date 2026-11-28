@@ -167,13 +167,7 @@ type AsmrOneClient struct {
 // NewAsmrOneClient opens the catalog and track-title clients for one sync.
 func NewAsmrOneClient(cfg *config.Config) (*AsmrOneClient, error) {
 	snap := cfg.Snapshot()
-	source, err := asmrone.New(asmrone.Options{
-		BaseURLs:    snap.AsmrOneBaseURLs,
-		Locale:      snap.ScraperLocale,
-		UserAgent:   snap.ScraperUserAgent,
-		ProxyURL:    snap.ScraperProxy,
-		MinInterval: time.Duration(snap.AsmrOneIntervalSec * float64(time.Second)),
-	})
+	source, err := newAsmrOneSource(&snap)
 	if err != nil {
 		return nil, err
 	}
@@ -182,6 +176,16 @@ func NewAsmrOneClient(cfg *config.Config) (*AsmrOneClient, error) {
 		return nil, err
 	}
 	return &AsmrOneClient{source: source, trackLists: trackLists}, nil
+}
+
+func newAsmrOneSource(cfg *config.Config) (*asmrone.Client, error) {
+	return asmrone.New(asmrone.Options{
+		BaseURLs:    cfg.AsmrOneBaseURLs,
+		Locale:      cfg.ScraperLocale,
+		UserAgent:   cfg.ScraperUserAgent,
+		ProxyURL:    cfg.ScraperProxy,
+		MinInterval: time.Duration(cfg.AsmrOneIntervalSec * float64(time.Second)),
+	})
 }
 
 // SyncWorkRemoteTracks stores one work's ASMR.one audio tree and attachments,
@@ -203,7 +207,25 @@ func SyncWorkRemoteTracks(ctx context.Context, store *db.Store, client *AsmrOneC
 	if err != nil {
 		return 0, err
 	}
+	inputs, attachJSON := asmrOneTrackInputs(bundle)
+	if err := store.SaveRemoteTracks(ctx, wno, inputs, attachJSON); err != nil {
+		return 0, err
+	}
+	if !client.trackListsPaused.Load() && len(inputs) > 1 {
+		const autoTrackTitleTimeout = 6 * time.Second
+		titleCtx, cancel := context.WithTimeout(ctx, autoTrackTitleTimeout)
+		defer cancel()
+		if _, err := EnrichAsmrOneTrackTitles(titleCtx, store, client.trackLists, wno, false); err != nil && ctx.Err() == nil {
+			if dlsite.IsTrackListAccessError(err) || errors.Is(err, context.DeadlineExceeded) {
+				client.trackListsPaused.Store(true)
+			}
+			slog.Warn("ASMR.one tracks saved; DLsite titles unavailable", "workno", wno, "error", err)
+		}
+	}
+	return len(inputs), nil
+}
 
+func asmrOneTrackInputs(bundle *asmrone.TracksBundle) ([]db.RemoteTrackInput, string) {
 	inputs := make([]db.RemoteTrackInput, 0, len(bundle.AudioTracks))
 	for _, tr := range bundle.AudioTracks {
 		inputs = append(inputs, db.RemoteTrackInput{
@@ -225,22 +247,7 @@ func SyncWorkRemoteTracks(ctx context.Context, store *db.Store, client *AsmrOneC
 			attachJSON = string(raw)
 		}
 	}
-
-	if err := store.SaveRemoteTracks(ctx, wno, inputs, attachJSON); err != nil {
-		return 0, err
-	}
-	if !client.trackListsPaused.Load() && len(inputs) > 1 {
-		const autoTrackTitleTimeout = 6 * time.Second
-		titleCtx, cancel := context.WithTimeout(ctx, autoTrackTitleTimeout)
-		defer cancel()
-		if _, err := EnrichAsmrOneTrackTitles(titleCtx, store, client.trackLists, wno, false); err != nil && ctx.Err() == nil {
-			if dlsite.IsTrackListAccessError(err) || errors.Is(err, context.DeadlineExceeded) {
-				client.trackListsPaused.Store(true)
-			}
-			slog.Warn("ASMR.one tracks saved; DLsite titles unavailable", "workno", wno, "error", err)
-		}
-	}
-	return len(inputs), nil
+	return inputs, attachJSON
 }
 
 // SyncAsmrOneCatalog incrementally fetches paginated works from GET /api/works,

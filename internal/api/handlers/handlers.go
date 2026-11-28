@@ -29,6 +29,7 @@ type TaskRunner interface {
 	TriggerScan(storageID int64, scrapeMetadata bool, forceScrape bool) (bool, error)
 	TriggerAsmrOneSync(opts scrape.SyncOptions) (bool, error)
 	TriggerASMR18Sync(opts scrape.ASMR18Options) (bool, error)
+	TriggerIncrementalSync() bool
 	Cancel() bool
 	ServeSSE(w http.ResponseWriter, r *http.Request)
 	SnapshotJSON() any

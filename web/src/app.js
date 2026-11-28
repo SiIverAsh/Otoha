@@ -2141,6 +2141,11 @@ document.addEventListener("click", async (e) => {
         }
         break;
       }
+      case "sync-sources-incremental": {
+        const { started } = await api("/api/sources/sync-incremental", { method: "POST" });
+        if (!started) notify("已有后台任务正在运行。");
+        break;
+      }
       case "asmr18-preview":
       case "asmr18-import": {
         const urls = document.getElementById("asmr18-urls").value.split(/\s+/).filter(Boolean);

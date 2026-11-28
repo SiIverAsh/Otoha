@@ -11,7 +11,7 @@ const librarySource = readFileSync(new URL("../src/library.js", import.meta.url)
   .replace(/^export /gm, "");
 const navigationScript = new Script(`${librarySource}\n${source}
   render = recordRender;
-  notify = failOnNotification;
+  notify = onNotification;
   ({ state, syncSidebarPresentation, captureDrawerInputs, restoreDrawerInputs,
     renderFavoritesTab, renderPlayerHTML, setLibraryUser });
 `, { filename: "web/src/app.js" });
@@ -23,6 +23,7 @@ function loadNavigation({
   drawers = new Map(),
   pathname = "/",
   search = "",
+  onNotification = (message) => assert.fail(message),
 } = {}) {
   const documentListeners = new Map();
   const fragmentRequests = [];
@@ -48,9 +49,9 @@ function loadNavigation({
       querySelectorAll: () => [],
     },
     enhanceDropdowns() {},
-    failOnNotification(message) { assert.fail(message); },
+    onNotification,
     async fetch(url, options) {
-      if (options.method) posts.push({ url, method: options.method, body: JSON.parse(options.body) });
+      if (options.method) posts.push({ url, method: options.method, body: options.body && JSON.parse(options.body) });
       else gets.push(url);
       return { ok: true, json: async () => responses.get(url) ?? {} };
     },
@@ -303,6 +304,29 @@ test("drawer saves post explicit fields and refresh the same work with draft pre
   for (const request of navigation.fragmentRequests.filter(({ target }) => target === "#drawer-region")) {
     assert.equal(request.headers["X-Otoha-Preserve-Input"], "1");
   }
+});
+
+test("one-click incremental sync starts a single background task", async () => {
+  const url = "/api/sources/sync-incremental";
+  const responses = new Map([[url, { started: true }]]);
+  const navigation = loadNavigation({ responses });
+
+  await navigation.click("sync-sources-incremental");
+
+  assert.deepEqual(navigation.posts, [{ url, method: "POST", body: undefined }]);
+});
+
+test("one-click incremental sync reports an already running task", async () => {
+  const responses = new Map([["/api/sources/sync-incremental", { started: false }]]);
+  const messages = [];
+  const navigation = loadNavigation({
+    responses,
+    onNotification: (message) => messages.push(message),
+  });
+
+  await navigation.click("sync-sources-incremental");
+
+  assert.deepEqual(messages, ["已有后台任务正在运行。"]);
 });
 
 test("a late tag save cannot replace a newly opened drawer", async () => {

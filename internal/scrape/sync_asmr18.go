@@ -28,6 +28,7 @@ type ASMR18Options struct {
 	IntervalSec   *float64 `json:"interval_sec,omitempty"` // nil uses asmr18.DefaultInterval
 	ProbeDuration bool     `json:"probe_duration"`
 	Refresh       bool     `json:"refresh"`
+	onlyNew       bool
 }
 
 func (o ASMR18Options) Validate() error {
@@ -108,7 +109,13 @@ func syncASMR18(ctx context.Context, store *db.Store, index *search.Engine, clie
 	}
 	completed := map[string]bool{}
 	if !opts.DryRun && !opts.Refresh {
-		ids, err := store.ListASMR18Worknos(ctx, opts.ProbeDuration)
+		var ids []string
+		var err error
+		if opts.onlyNew {
+			ids, err = store.ListAllASMR18Worknos(ctx)
+		} else {
+			ids, err = store.ListASMR18Worknos(ctx, opts.ProbeDuration)
+		}
 		if err != nil {
 			return p, err
 		}
@@ -168,15 +175,13 @@ func syncASMR18(ctx context.Context, store *db.Store, index *search.Engine, clie
 		// Source commits and search updates are separate. Repair skipped documents
 		// locally as well, so a prior cancellation/index failure never hides a work.
 		if index != nil && len(skippedIDs) > 0 {
-			docs := make([]db.SearchDocument, 0, len(skippedIDs))
-			for _, id := range skippedIDs {
-				doc, err := store.GetSearchDocument(ctx, id)
-				if err != nil {
-					return err
-				}
-				docs = append(docs, *doc)
+			var err error
+			if opts.onlyNew {
+				err = repairMissingSearchDocuments(ctx, store, index, skippedIDs)
+			} else {
+				err = indexSearchDocuments(ctx, store, index, skippedIDs)
 			}
-			if err := index.IndexWorkBatch(docs); err != nil {
+			if err != nil {
 				return fmt.Errorf("index existing ASMR18 sources: %w", err)
 			}
 		}
@@ -256,17 +261,30 @@ func syncASMR18(ctx context.Context, store *db.Store, index *search.Engine, clie
 						}
 						inputs = append(inputs, in)
 					}
+					saved := true
 					if !opts.DryRun {
 						var inserted bool
-						inserted, err = store.SaveASMR18Work(ctx, &w.Metadata, r.job.url, inputs)
-						if err == nil {
+						if opts.onlyNew {
+							inserted, saved, err = store.SaveNewASMR18Work(ctx, &w.Metadata, r.job.url, inputs)
+						} else {
+							inserted, err = store.SaveASMR18Work(ctx, &w.Metadata, r.job.url, inputs)
+						}
+						if err == nil && !saved {
+							p.Skipped++
+						}
+						if err == nil && saved {
 							if inserted {
 								p.Inserted++
 							} else {
 								p.Merged++
 							}
 							if index != nil {
-								doc, e := store.GetSearchDocument(ctx, w.Metadata.Workno)
+								indexCtx := ctx
+								if opts.onlyNew {
+									// Finish indexing a committed import when the task is cancelled.
+									indexCtx = context.WithoutCancel(ctx)
+								}
+								doc, e := store.GetSearchDocument(indexCtx, w.Metadata.Workno)
 								if e == nil {
 									e = index.IndexWork(*doc)
 								}
@@ -274,7 +292,7 @@ func syncASMR18(ctx context.Context, store *db.Store, index *search.Engine, clie
 							}
 						}
 					}
-					if err == nil {
+					if err == nil && saved {
 						p.Tracks += len(inputs)
 					}
 				}

@@ -63,6 +63,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	apiMux.HandleFunc("POST /api/asmr18/sync", h.TriggerASMR18Sync)
 	apiMux.HandleFunc("POST /api/asmrone/sync", h.TriggerAsmrOneSync)
 	apiMux.HandleFunc("GET /api/asmrone/status", h.GetAsmrOneSyncStatus)
+	apiMux.HandleFunc("POST /api/sources/sync-incremental", h.TriggerIncrementalSync)
 
 	apiMux.HandleFunc("GET /api/search", h.SearchWorks)
 	apiMux.HandleFunc("POST /api/search/reindex", h.Reindex)
