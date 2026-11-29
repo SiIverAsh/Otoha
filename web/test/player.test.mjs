@@ -93,6 +93,7 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
   const subtitle = { textContent: "", hidden: true };
   const pendingSubtitles = new Map();
   const hls = { source: null, destroyed: false };
+  let clickListener;
   let sleepSchedule;
 
   class FakeHls {
@@ -119,13 +120,16 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
     FormData,
     performance: { now: () => 1000 },
     window: { Hls: FakeHls, matchMedia: () => new EventTarget(), addEventListener() {} },
+    handleLibraryAction: () => false,
     isFavorite: () => false,
     localStorage: {
       getItem: (key) => preferences.get(key) ?? null,
       setItem: (key, value) => preferences.set(key, String(value)),
     },
     document: {
-      addEventListener() {},
+      addEventListener(type, listener) {
+        if (type === "click") clickListener = listener;
+      },
       querySelector: (selector) => elements.get(selector) ?? null,
       querySelectorAll: (selector) => elements.get(selector) ?? [],
       getElementById: (id) => id === "player-sub" ? subtitle : elements.get(`#${id}`) ?? null,
@@ -158,6 +162,12 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
     heartbeats,
     subtitle,
     hls,
+    clickAction(action) {
+      return clickListener({ target: {
+        dataset: { action },
+        closest(selector) { return selector === "[data-action]" ? this : null; },
+      } });
+    },
     get sleepSchedule() {
       return sleepSchedule;
     },
@@ -496,6 +506,54 @@ test("the mini player shows the current work and an independent playback control
   assert.ok(!second.includes(firstTrack.workno));
   app.audio.pause();
   assert.match(playerTag(miniPlayer(), "player-dock-toggle"), /aria-label="播放"/);
+});
+
+test("the progress buttons seek five seconds and respect the media bounds", async () => {
+  const app = createPlayer();
+  const seekButtons = () => app.renderPlayerHTML().match(/<button[^>]+data-action="player-seek-(?:back|forward)"[^>]*>/g);
+  const idle = seekButtons();
+  assert.equal(idle?.length, 2);
+  assert.match(idle[0], /aria-label="倒退 5 秒"[^>]+\bdisabled\b/);
+  assert.match(idle[1], /aria-label="快进 5 秒"[^>]+\bdisabled\b/);
+
+  await app.playSavedQueue([firstTrack], 0);
+  app.audio.loadMetadata();
+  const [back, forward] = seekButtons();
+  assert.doesNotMatch(back, /\bdisabled\b/);
+  assert.doesNotMatch(forward, /\bdisabled\b/);
+
+  app.audio.currentTime = 8.5;
+  await app.clickAction("player-seek-back");
+  assert.equal(app.audio.currentTime, 3.5);
+  await app.clickAction("player-seek-back");
+  assert.equal(app.audio.currentTime, 0);
+  await app.clickAction("player-seek-forward");
+  assert.equal(app.audio.currentTime, 5);
+
+  app.audio.pause();
+  app.audio.currentTime = app.audio.duration - 2;
+  await app.clickAction("player-seek-forward");
+  app.audio.dispatchEvent(new Event("seeked"));
+  assert.equal(app.audio.currentTime, app.audio.duration);
+  assert.equal(app.player.currentTime, app.audio.duration);
+  assert.equal(app.audio.paused, true);
+});
+
+test("progress buttons accumulate pending seeks on the segment timeline", async () => {
+  const app = createPlayer();
+  const segment = { ...firstTrack, start_seconds: 30, end_seconds: 52, play_position: 4 };
+  await app.playQueueIndex(0, null, { tracks: [segment], folderScope: "ASMR18" });
+
+  await app.clickAction("player-seek-back");
+  await app.clickAction("player-seek-forward");
+  await app.clickAction("player-seek-forward");
+  app.audio.loadMetadata();
+  assert.equal(app.audio.currentTime, 40);
+  assert.equal(app.player.currentTime, 10);
+
+  app.audio.currentTime = 50;
+  await app.clickAction("player-seek-forward");
+  assert.equal(app.audio.currentTime, 52);
 });
 
 test("a segment resumes and seeks relative to its own timeline", async () => {

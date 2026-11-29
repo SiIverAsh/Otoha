@@ -69,6 +69,7 @@ const state = {
   heartbeatIntervalSec: 30,
 };
 
+const SEEK_STEP_SECONDS = 5;
 const audio = new Audio();
 let hlsPlayer = null;
 let pendingSeek = null;
@@ -1359,9 +1360,13 @@ function renderPlayerHTML() {
             ${renderPlayerButton("player-next", "next", "下一首", p.queueIndex + 1 >= p.queue.length ? "disabled" : "")}
           </div>
           <div class="player-seek-row">
+            <button type="button" class="icon-button player-seek-step" data-action="player-seek-back"
+              aria-label="倒退 ${SEEK_STEP_SECONDS} 秒" title="倒退 ${SEEK_STEP_SECONDS} 秒" ${p.track ? "" : "disabled"}>−${SEEK_STEP_SECONDS}</button>
             <span id="player-elapsed" class="player-elapsed mono">${p.currentTime ? fmtSec(p.currentTime) : "00:00"}</span>
             <input id="player-seek" type="range" min="0" max="${maxSeek}" value="${seekValue}" aria-label="播放进度" style="--played:${100 * seekValue / maxSeek}%" ${p.track ? "" : "disabled"} />
             <span id="player-duration" class="player-duration mono">${fmtSec(p.duration)}</span>
+            <button type="button" class="icon-button player-seek-step" data-action="player-seek-forward"
+              aria-label="快进 ${SEEK_STEP_SECONDS} 秒" title="快进 ${SEEK_STEP_SECONDS} 秒" ${p.track ? "" : "disabled"}>+${SEEK_STEP_SECONDS}</button>
           </div>
         </div>
 
@@ -2079,6 +2084,14 @@ document.addEventListener("click", async (e) => {
       case "player-next":
         await playQueueIndex(state.player.queueIndex + 1, 0);
         break;
+      case "player-seek-back":
+      case "player-seek-forward": {
+        const offset = act === "player-seek-back" ? -SEEK_STEP_SECONDS : SEEK_STEP_SECONDS;
+        const position = getTrackPosition() + offset;
+        const { duration } = state.player;
+        seekTrack(duration > 0 ? Math.min(position, duration) : position);
+        break;
+      }
       case "player-queue-track": {
         const index = Number(target.dataset.index);
         if (index !== state.player.queueIndex) await playQueueIndex(index, 0);

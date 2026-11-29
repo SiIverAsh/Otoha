@@ -2126,9 +2126,16 @@ button.drawer-original-link {
 
 .player-seek-row {
   display: grid;
-  grid-template-columns: minmax(38px, auto) minmax(0, 1fr) minmax(38px, auto);
+  grid-template-columns: auto minmax(38px, auto) minmax(0, 1fr) minmax(38px, auto) auto;
   align-items: center;
   gap: 6px;
+}
+
+.player-seek-step {
+  width: 32px;
+  height: 28px;
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .player-elapsed,
@@ -2915,7 +2922,7 @@ button.drawer-original-link {
   :root {
     --sidebar-collapsed: 56px;
     --content-padding: 15px;
-    --player-height: 118px;
+    --player-height: 128px;
     --player-gap: 10px;
   }
 
@@ -2980,7 +2987,7 @@ button.drawer-original-link {
 
   .player-bar {
     grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-rows: 40px 18px 32px;
+    grid-template-rows: 40px 28px 32px;
     gap: 4px 6px;
     padding: 8px 10px;
     border-radius: 12px;
