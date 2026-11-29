@@ -100,7 +100,7 @@ func TestDrawerShowsOneTrackSyncActionRegardlessOfSources(t *testing.T) {
 func renderDrawerForNavigation(t *testing.T, detail *db.WorkDetail) *goquery.Document {
 	t.Helper()
 	var result strings.Builder
-	if err := WorkDrawer(detail, "{}", false).Render(t.Context(), &result); err != nil {
+	if err := WorkDrawer(detail, "{}", false, nil).Render(t.Context(), &result); err != nil {
 		t.Fatal(err)
 	}
 	document, err := goquery.NewDocumentFromReader(strings.NewReader(result.String()))

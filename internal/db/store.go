@@ -959,6 +959,31 @@ func (s *Store) GetRemoteWorkDetail(ctx context.Context, workno string, userID i
 	return s.getWorkDetail(ctx, workno, userID, source)
 }
 
+// WorkPaths returns the storage paths recorded for a canonical work number.
+func (s *Store) WorkPaths(ctx context.Context, workno string) ([]WorkPath, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT wp.workno, wp.storage_id, COALESCE(st.name, ''), COALESCE(st.root, ''), wp.rel_path
+		FROM work_path wp
+		LEFT JOIN storage st ON st.id = wp.storage_id
+		WHERE wp.workno = ?
+		ORDER BY wp.storage_id ASC, wp.rel_path ASC
+	`, workno)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var paths []WorkPath
+	for rows.Next() {
+		var workPath WorkPath
+		if err := rows.Scan(&workPath.Workno, &workPath.StorageID, &workPath.StorageName, &workPath.StorageRoot, &workPath.RelPath); err != nil {
+			return nil, err
+		}
+		paths = append(paths, workPath)
+	}
+	return paths, rows.Err()
+}
+
 func (s *Store) getWorkDetail(ctx context.Context, workno string, userID int64, source WorkSource) (*WorkDetail, error) {
 	wno := dlsite.NormalizeWorkno(workno)
 	if wno == "" {
@@ -1074,26 +1099,10 @@ func (s *Store) getWorkDetail(ctx context.Context, workno string, userID int64, 
 	}
 	tRows.Close()
 
-	// Paths
-	pathRows, err := s.db.QueryContext(ctx, `
-		SELECT wp.workno, wp.storage_id, COALESCE(st.name, ''), COALESCE(st.root, ''), wp.rel_path
-		FROM work_path wp
-		LEFT JOIN storage st ON st.id = wp.storage_id
-		WHERE wp.workno = ?
-		ORDER BY wp.storage_id ASC, wp.rel_path ASC
-	`, wno)
+	d.Paths, err = s.WorkPaths(ctx, wno)
 	if err != nil {
 		return nil, err
 	}
-	for pathRows.Next() {
-		var p WorkPath
-		if err := pathRows.Scan(&p.Workno, &p.StorageID, &p.StorageName, &p.StorageRoot, &p.RelPath); err != nil {
-			pathRows.Close()
-			return nil, err
-		}
-		d.Paths = append(d.Paths, p)
-	}
-	pathRows.Close()
 
 	// Tracks + play_position (§9.5) — prioritize local tracks over remote tracks if both exist!
 	trRows, err := s.db.QueryContext(ctx, `

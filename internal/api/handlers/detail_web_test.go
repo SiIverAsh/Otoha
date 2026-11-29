@@ -36,12 +36,18 @@ func TestWorkDrawerRendersTrackTreeAndPlaybackData(t *testing.T) {
 	}, "", false); err != nil {
 		t.Fatal(err)
 	}
+	const attachments = `[
+		{"rel_path":"Notes.txt","type":"text","download_url":"https://media.example/notes.txt"},
+		{"rel_path":"Bonus/Scene.MP4","type":"other","stream_url":"https://media.example/stream.mp4","download_url":"https://media.example/original.mp4"},
+		{"rel_path":"Bonus/Picture.png","type":"image","download_url":"https://media.example/picture.png"},
+		{"rel_path":"Unreachable.jpg","type":"image","stream_url":"https://","download_url":"file:///unreachable.jpg"}
+	]`
 	if err := store.SaveRemoteTracks(ctx, workno, []db.RemoteTrackInput{{
 		RelPath:     "Collection/Scene.m4a",
 		Duration:    90,
 		StreamURL:   "https://media.example/scene.m3u8?quality=high",
 		SubtitleURL: "https://media.example/scene.lrc",
-	}}, `[{"rel_path":"Notes.txt","type":"text","download_url":"https://media.example/notes.txt"}]`); err != nil {
+	}}, attachments); err != nil {
 		t.Fatal(err)
 	}
 	handler := API{Store: store, Cfg: cfg}
@@ -109,6 +115,43 @@ func TestWorkDrawerRendersTrackTreeAndPlaybackData(t *testing.T) {
 			if drawer.Find(".drawer-edition-language").Text() != "日本語" ||
 				drawer.Find("a[href='https://media.example/notes.txt']").Length() != 1 {
 				t.Fatal("missing edition or attachment")
+			}
+
+			attachments := drawer.Find("[data-work-attachments]")
+			for _, test := range []struct {
+				name      string
+				selector  string
+				attribute string
+				want      string
+			}{
+				{
+					name:      "video prefers stream URL",
+					selector:  "template[data-attachment-media] video[controls] source[type='video/mp4']",
+					attribute: "src",
+					want:      "https://media.example/stream.mp4",
+				},
+				{
+					name:      "video original link uses download URL",
+					selector:  "a[aria-label='打开原文件 Bonus/Scene.MP4']",
+					attribute: "href",
+					want:      "https://media.example/original.mp4",
+				},
+				{
+					name:      "image falls back to download URL",
+					selector:  "template[data-attachment-media] img[alt='Bonus/Picture.png']",
+					attribute: "src",
+					want:      "https://media.example/picture.png",
+				},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					node := attachments.Find(test.selector)
+					if got := node.AttrOr(test.attribute, ""); node.Length() != 1 || got != test.want {
+						t.Fatalf("matched %d nodes with %s %q, want one with %q", node.Length(), test.attribute, got, test.want)
+					}
+				})
+			}
+			if attachments.Find("img[alt='Unreachable.jpg'], a[aria-label='打开原文件 Unreachable.jpg']").Length() != 0 {
+				t.Fatal("attachment with invalid media URLs rendered a preview or link")
 			}
 		})
 	}

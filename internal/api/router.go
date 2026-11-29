@@ -54,6 +54,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	apiMux.HandleFunc("GET /api/works", h.ListWorks)
 	apiMux.HandleFunc("GET /api/works/facets", h.ListFacets)
 	apiMux.HandleFunc("GET /api/works/{workno}", h.GetWork)
+	apiMux.HandleFunc("GET /api/works/{workno}/attachments", h.ServeWorkAttachment)
 	apiMux.HandleFunc("PUT /api/works/{workno}/metadata", h.UpdateWorkMetadata)
 	apiMux.HandleFunc("POST /api/works/{workno}/scrape", h.ScrapeSingleWork)
 	apiMux.HandleFunc("POST /api/works/{workno}/sync-tracks", h.SyncWorkTracks)

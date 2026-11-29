@@ -95,7 +95,7 @@ func (a *API) loadDrawerDetail(r *http.Request, ref drawerSource) (*db.WorkDetai
 	return detail, nil
 }
 
-// WorkDrawer renders the authenticated user's work detail and track tree as HTML.
+// WorkDrawer renders the authenticated user's work detail, tracks and attachments as HTML.
 func (a *API) WorkDrawer(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ref, valid := parseDrawerSource(r)
@@ -150,7 +150,11 @@ func (a *API) WorkDrawer(w http.ResponseWriter, r *http.Request) {
 
 	var output bytes.Buffer
 	edit := r.URL.Query().Get("edit") == "1"
-	if err := views.WorkDrawer(detail, string(payload), edit).Render(r.Context(), &output); err != nil {
+	var localAttachments []views.LocalAttachment
+	if ref.Source == db.AllWorkSources && len(detail.Paths) > 0 {
+		localAttachments = a.drawerLocalAttachments(r.Context(), detail)
+	}
+	if err := views.WorkDrawer(detail, string(payload), edit, localAttachments).Render(r.Context(), &output); err != nil {
 		slog.Error("render work drawer", "workno", detail.Workno, "error", err)
 		http.Error(w, "无法加载作品详情", http.StatusInternalServerError)
 		return

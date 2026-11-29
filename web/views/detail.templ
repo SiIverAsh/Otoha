@@ -40,8 +40,8 @@ templ DLsiteLink(work db.Work, className string, text string) {
 	</a>
 }
 
-// WorkDrawer renders work metadata, user state, and the playable track tree.
-templ WorkDrawer(detail *db.WorkDetail, payload string, editing bool) {
+// WorkDrawer renders work metadata, user state, tracks, and attachments.
+templ WorkDrawer(detail *db.WorkDetail, payload string, editing bool, localAttachments []LocalAttachment) {
 	<aside class="drawer" data-workno={ detail.Workno } data-detail={ payload } aria-label="作品详情">
 		<div class="drawer-toolbar">
 			<span class="mono">
@@ -76,6 +76,7 @@ templ WorkDrawer(detail *db.WorkDetail, payload string, editing bool) {
 			</div>
 		</div>
 		@drawerPersonalState(detail)
+		@drawerAttachments(localAttachments, parseMetadataList[drawerRemoteAttachment](detail.RemoteFilesJSON))
 		<div class="drawer-section">
 			<div class="drawer-section-title">
 				<span>音轨目录树 ({ fmt.Sprint(len(detail.Tracks)) })</span>
@@ -87,7 +88,6 @@ templ WorkDrawer(detail *db.WorkDetail, payload string, editing bool) {
 				<div style="color:var(--muted);">暂无本地音轨文件</div>
 			}
 		</div>
-		@drawerAttachments(parseMetadataList[drawerAttachment](detail.RemoteFilesJSON))
 		if len(detail.Paths) > 0 {
 			<div class="drawer-section">
 				<div class="drawer-section-title">存储路径 ({ fmt.Sprint(len(detail.Paths)) })</div>
@@ -311,18 +311,64 @@ templ drawerTrack(name string, track *db.Track, parentRel string) {
 	</div>
 }
 
-templ drawerAttachments(attachments []drawerAttachment) {
-	if len(attachments) > 0 {
-		<div class="drawer-section">
-			<div class="drawer-section-title">特典与文本附件 ({ fmt.Sprint(len(attachments)) })</div>
-			for _, attachment := range attachments[:min(20, len(attachments))] {
-				<div style="display:flex;justify-content:space-between;font-size:11px;padding:2px 0;">
-					<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title={ attachment.RelPath }>[{ attachment.Kind }] { attachment.RelPath }</span>
-					if target := attachment.publicURL(); target != "" {
-						<a href={ templ.URL(target) } target="_blank" rel="noreferrer" style="flex-shrink:0;margin-left:6px;">查看</a>
+templ drawerAttachments(local []LocalAttachment, remote []drawerRemoteAttachment) {
+	if count := len(local) + len(remote); count > 0 {
+		<details class="drawer-section drawer-attachment-list" data-work-attachments>
+			<summary class="drawer-section-title">附件 ({ fmt.Sprint(count) })</summary>
+			for _, attachment := range local {
+				@drawerAttachmentItem(attachment.drawerAttachment())
+			}
+			for _, attachment := range remote {
+				@drawerAttachmentItem(attachment.drawerAttachment())
+			}
+		</details>
+	}
+}
+
+templ drawerAttachmentItem(attachment drawerAttachment) {
+	if attachment.previewURL != "" {
+		<details class="drawer-attachment" name="work-attachment-preview" data-attachment-preview>
+			<summary>{ attachment.label }</summary>
+			<div class="drawer-attachment-preview">
+				<template data-attachment-media>
+					if attachment.mimeType == "video/mp4" {
+						<video
+							class="drawer-attachment-media"
+							controls
+							playsinline
+							preload="none"
+							aria-label={ attachment.label }
+						>
+							<source src={ attachment.previewURL } type="video/mp4"/>
+						</video>
+					} else {
+						<img
+							class="drawer-attachment-media"
+							src={ attachment.previewURL }
+							alt={ attachment.label }
+							referrerpolicy="no-referrer"
+						/>
 					}
-				</div>
+				</template>
+				@drawerAttachmentLink(attachment)
+			</div>
+		</details>
+	} else {
+		<div class="drawer-attachment drawer-attachment-file">
+			<span>{ attachment.label }</span>
+			if attachment.openURL != "" {
+				@drawerAttachmentLink(attachment)
 			}
 		</div>
 	}
+}
+
+templ drawerAttachmentLink(attachment drawerAttachment) {
+	<a
+		href={ templ.URL(attachment.openURL) }
+		target="_blank"
+		rel="noopener noreferrer"
+		hx-boost="false"
+		aria-label={ "打开原文件 " + attachment.label }
+	>打开原文件</a>
 }

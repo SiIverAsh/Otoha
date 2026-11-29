@@ -849,6 +849,7 @@ function finishClosingDrawer() {
 function closeWorkDrawer() {
   ++drawerRequestId;
   if (!state.detail || drawerClosing) return;
+  document.querySelector('.drawer [data-attachment-preview][open] video')?.pause();
   const drawer = document.querySelector(".drawer");
   if (!drawer || reducedMotion.matches) {
     cancelDrawerMotion();
@@ -970,6 +971,21 @@ reducedMotion.addEventListener("change", () => {
     settingsDisclosureMotion.get(section)?.finish();
   }
 });
+
+document.addEventListener("toggle", ({ target }) => {
+  if (!(target instanceof HTMLDetailsElement)) return;
+  if (target.matches("[data-work-attachments]")) {
+    if (!target.open) target.querySelector("[data-attachment-preview][open] video")?.pause();
+    return;
+  }
+  if (!target.matches("[data-attachment-preview]")) return;
+  if (!target.open) {
+    target.querySelector("video")?.pause();
+    return;
+  }
+  const media = target.querySelector("template[data-attachment-media]");
+  if (media) media.replaceWith(media.content.cloneNode(true));
+}, true);
 
 document.addEventListener("keydown", (e) => {
   if (e.defaultPrevented || e.isComposing) return;
@@ -1729,6 +1745,7 @@ function beforeDrawerSwap(detail) {
   drawerResponseStatus = detail.xhr.status;
   if (!detail.shouldSwap) return;
   const drawer = detail.target.querySelector(".drawer");
+  document.querySelector('.drawer [data-attachment-preview][open] video')?.pause();
   drawerClosing = false;
   drawerTransition = {
     requestId,

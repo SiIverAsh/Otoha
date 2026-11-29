@@ -14,6 +14,7 @@ import (
 
 	"github.com/SiIverAsh/otoha/internal/db"
 	"github.com/SiIverAsh/otoha/internal/dlsite"
+	"github.com/SiIverAsh/otoha/internal/storage"
 )
 
 const dlsiteOrigin = "https://www.dlsite.com"
@@ -150,14 +151,54 @@ func originalWorkno(detail *db.WorkDetail) string {
 	return original
 }
 
-type drawerAttachment struct {
-	Kind        string `json:"type"`
+// LocalAttachment describes a previewable file in a work's local storage.
+type LocalAttachment struct {
+	RelPath     string
+	URL         string
+	MIMEType    string
+	StorageName string
+}
+
+type drawerRemoteAttachment struct {
 	RelPath     string `json:"rel_path"`
+	StreamURL   string `json:"stream_url"`
 	DownloadURL string `json:"download_url"`
 }
 
-func (attachment drawerAttachment) publicURL() string {
-	target, err := url.Parse(attachment.DownloadURL)
+type drawerAttachment struct {
+	label      string
+	previewURL string
+	openURL    string
+	mimeType   string
+}
+
+func (attachment LocalAttachment) drawerAttachment() drawerAttachment {
+	return drawerAttachment{
+		label:      "[" + attachment.StorageName + "] " + attachment.RelPath,
+		previewURL: attachment.URL,
+		openURL:    attachment.URL,
+		mimeType:   attachment.MIMEType,
+	}
+}
+
+func (attachment drawerRemoteAttachment) drawerAttachment() drawerAttachment {
+	downloadURL := publicAttachmentURL(attachment.DownloadURL)
+	streamURL := publicAttachmentURL(attachment.StreamURL)
+	previewType := storage.AttachmentContentType(attachment.RelPath)
+	previewURL := ""
+	if previewType != "" {
+		previewURL = cmp.Or(streamURL, downloadURL)
+	}
+	return drawerAttachment{
+		label:      attachment.RelPath,
+		previewURL: previewURL,
+		openURL:    cmp.Or(downloadURL, streamURL),
+		mimeType:   previewType,
+	}
+}
+
+func publicAttachmentURL(rawURL string) string {
+	target, err := url.Parse(rawURL)
 	if err != nil || target.Host == "" || target.User != nil {
 		return ""
 	}
@@ -168,7 +209,7 @@ func (attachment drawerAttachment) publicURL() string {
 }
 
 func parseMetadataList[T interface {
-	drawerEdition | drawerAttachment | drawerRank
+	drawerEdition | drawerRemoteAttachment | drawerRank
 }](raw string) []T {
 	if raw == "" {
 		return nil
