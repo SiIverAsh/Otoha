@@ -50,8 +50,9 @@ function send(element, type, fields = {}) {
   return event;
 }
 
-function fixture() {
+function fixture({ source = "asmrone", searchEndpoint } = {}) {
   const form = new TestElement();
+  form.dataset.searchEndpoint = searchEndpoint;
   const input = new TestElement();
   input.id = "search-input";
   input.value = "";
@@ -82,7 +83,7 @@ function fixture() {
     FormData: class {
       constructor(element) {
         assert.equal(element, form);
-        return new URLSearchParams({ q: input.value, source: "asmrone", age: "all", page: "3" });
+        return new URLSearchParams({ q: input.value, source, age: "all", page: "3" });
       }
     },
     setTimeout(callback) {
@@ -97,7 +98,9 @@ function fixture() {
         requests.push({ url, signal, respond: (items) => resolve({ items }) });
       });
     },
-    async recordWork(workno) { openedWorks.push(workno); },
+    async recordWork(workno, { liveSource, liveCategory }) {
+      openedWorks.push(liveSource ? { workno, liveSource, liveCategory } : workno);
+    },
   });
   bindSearchSuggestions(form);
 
@@ -170,6 +173,21 @@ test("a late response cannot replace newer suggestions", async () => {
   assert.equal(search.requests.length, 2);
   assert.equal(search.list.hidden, true);
   assert.equal(search.input.getAttribute("aria-expanded"), "false");
+});
+
+test("online suggestions open the returned ASMR18 category", async () => {
+  const search = fixture({ source: "asmr18", searchEndpoint: "/ui/search/online" });
+  search.type("wind");
+  search.flushDebounce();
+  const [request] = search.requests;
+  assert.equal(request.url.pathname, "/ui/search/online");
+  assert.equal(request.url.searchParams.get("source"), "asmr18");
+  assert.equal(request.url.searchParams.get("q"), "wind");
+  request.respond([{ workno: "RJ000001", title: "Wind", live_source: "asmr18", live_category: "girls" }]);
+  await settle();
+
+  search.list.children[0].click();
+  assert.deepEqual(search.openedWorks, [{ workno: "RJ000001", liveSource: "asmr18", liveCategory: "girls" }]);
 });
 
 test("IME waits for committed text and Enter opens the active work", async () => {

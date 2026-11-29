@@ -951,6 +951,15 @@ func (s *Store) populateWorkRelations(ctx context.Context, works []Work, worknos
 
 // GetWorkDetail fetches full metadata, hierarchical track tree, and per-track play_position (§4.3 & §9.5).
 func (s *Store) GetWorkDetail(ctx context.Context, workno string, userID int64) (*WorkDetail, error) {
+	return s.getWorkDetail(ctx, workno, userID, AllWorkSources)
+}
+
+// GetRemoteWorkDetail returns tracks from the selected remote source.
+func (s *Store) GetRemoteWorkDetail(ctx context.Context, workno string, userID int64, source WorkSource) (*WorkDetail, error) {
+	return s.getWorkDetail(ctx, workno, userID, source)
+}
+
+func (s *Store) getWorkDetail(ctx context.Context, workno string, userID int64, source WorkSource) (*WorkDetail, error) {
 	wno := dlsite.NormalizeWorkno(workno)
 	if wno == "" {
 		wno = strings.ToUpper(strings.TrimSpace(workno))
@@ -1106,9 +1115,10 @@ func (s *Store) GetWorkDetail(ctx context.Context, workno string, userID int64) 
 		LEFT JOIN play_position pp ON pp.track_id = tr.id AND pp.user_id = ?
 		LEFT JOIN play_position source_position ON source_position.track_id = source.id AND source_position.user_id = ?
 		WHERE tr.workno = ?
+		AND (? = '' OR st.kind = ?)
 		AND NOT EXISTS (SELECT 1 FROM track segment WHERE segment.source_track_id = tr.id)
 		ORDER BY CASE WHEN COALESCE(st.kind, 'local') = 'local' THEN 0 ELSE 1 END, tr.ord ASC, tr.rel_path ASC
-	`, userID, userID, wno)
+	`, userID, userID, wno, source, source)
 	if err != nil {
 		return nil, err
 	}
@@ -1168,6 +1178,15 @@ func (s *Store) GetWorkDetail(ctx context.Context, workno string, userID int64) 
 	}
 	for i := range d.Tracks {
 		d.Tracks[i].Chapters = chapters[d.Tracks[i].ID]
+	}
+	if source != AllWorkSources {
+		d.HasSubtitle = false
+		for _, track := range d.Tracks {
+			d.HasSubtitle = d.HasSubtitle || track.HasSubtitle
+		}
+		if source == ASMR18Source {
+			d.RemoteFilesJSON = ""
+		}
 	}
 	d.TrackCount = len(d.Tracks)
 	d.Tree = BuildTrackTree(d.Tracks)
@@ -1441,6 +1460,35 @@ func (s *Store) UpdateTrackDuration(ctx context.Context, trackID int64, duration
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE track SET duration = ? WHERE id = ? AND (duration IS NULL OR duration <= 0)`, duration, trackID)
 	return err
+}
+
+// ListWorkProgress returns the user's local progress for the requested works.
+func (s *Store) ListWorkProgress(ctx context.Context, userID int64, worknos []string) (map[string]string, error) {
+	progress := make(map[string]string, len(worknos))
+	if len(worknos) == 0 {
+		return progress, nil
+	}
+	args := make([]any, 0, len(worknos)+1)
+	args = append(args, userID)
+	for _, workno := range worknos {
+		args = append(args, workno)
+	}
+	placeholders := "?" + strings.Repeat(",?", len(worknos)-1)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT workno, progress FROM user_state
+		WHERE user_id = ? AND progress IS NOT NULL AND workno IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list work progress: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var workno, state string
+		if err := rows.Scan(&workno, &state); err != nil {
+			return nil, fmt.Errorf("scan work progress: %w", err)
+		}
+		progress[workno] = state
+	}
+	return progress, rows.Err()
 }
 
 // UpsertUserState updates user progress, rating, and review (§5 & §9).

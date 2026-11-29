@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 
+	"github.com/SiIverAsh/otoha/internal/db"
 	"github.com/SiIverAsh/otoha/web/views"
 	"github.com/a-h/templ"
 )
@@ -42,13 +44,49 @@ func (a *API) CatalogQuery(r *http.Request) views.CatalogQuery {
 	if view != "table" {
 		view = "grid"
 	}
-	return views.CatalogQuery{Query: strings.TrimSpace(values.Get("q")), View: view, Options: opts}
+	query := views.CatalogQuery{Query: strings.TrimSpace(values.Get("q")), View: view, Options: opts}
+	if r.URL.Path == "/" && !values.Has("source") && !query.HasFilters() {
+		query.Options.Source = db.ASMRoneSource
+	}
+	if query.Online() {
+		query.Options.StorageID = 0
+		query.FacetLabel = values.Get("facet_label") == "1"
+	}
+	if query.Options.Source == db.ASMR18Source {
+		query.Category = asmr18CatalogCategory(opts.AgeMode, values.Get("category"))
+		query.Options.SubtitleOnly = false
+	}
+	if query.Options.Source == db.ASMRoneSource && query.Online() {
+		query.Options.PageSize = min(query.Options.PageSize, 100)
+		if opts.SortBy == "workno" {
+			query.Options.SortBy = "release_date"
+		}
+	}
+	return query
 }
 
 // CatalogPage renders the catalog or an index using the authenticated request.
 func (a *API) CatalogPage(r *http.Request, tab string) (templ.Component, error) {
 	ctx := r.Context()
 	query := a.CatalogQuery(r)
+	if query.Online() {
+		cfg := a.Cfg.Snapshot()
+		facets := a.onlineCatalogFacets(ctx, cfg, query.Options.Source)
+		page := views.CatalogData{
+			Query: query, Circles: facets.circles, VAs: facets.vas, Tags: facets.tags, FacetsUnavailable: facets.unavailable,
+		}
+		if tab != "works" {
+			return views.CatalogIndex(page, tab), nil
+		}
+		if query.FacetLabel && !resolveCatalogFacetLabels(&page.Query, facets) {
+			page.OnlineError = true
+			return views.Catalog(page), nil
+		}
+		if err := a.loadOnlineCatalogPage(ctx, cfg, &page); err != nil {
+			return nil, err
+		}
+		return views.Catalog(page), nil
+	}
 	opts := query.Options
 	opts.UserID = UserFromContext(ctx).ID
 	circles, vas, tags, err := a.Store.ListFacets(ctx, opts.AgeMode, opts.Source)
@@ -56,7 +94,9 @@ func (a *API) CatalogPage(r *http.Request, tab string) (templ.Component, error) 
 		return nil, fmt.Errorf("read work facets: %w", err)
 	}
 
-	page := views.CatalogData{Query: query, Circles: circles, VAs: vas, Tags: tags}
+	page := views.CatalogData{
+		Query: query, Circles: localCatalogFacets(circles), VAs: localCatalogFacets(vas), Tags: localCatalogFacets(tags),
+	}
 	if tab != "works" {
 		return views.CatalogIndex(page, tab), nil
 	}
@@ -83,4 +123,27 @@ func (a *API) CatalogPage(r *http.Request, tab string) (templ.Component, error) 
 		}
 	}
 	return views.Catalog(page), nil
+}
+
+func resolveCatalogFacetLabels(query *views.CatalogQuery, facets catalogFacets) bool {
+	for _, facet := range []struct {
+		value   *string
+		options []views.CatalogFacet
+	}{
+		{&query.Options.Circle, facets.circles},
+		{&query.Options.VA, facets.vas},
+		{&query.Options.Tag, facets.tags},
+	} {
+		label := *facet.value
+		if label == "" || slices.ContainsFunc(facet.options, func(option views.CatalogFacet) bool { return option.Value == label }) {
+			continue
+		}
+		index := slices.IndexFunc(facet.options, func(option views.CatalogFacet) bool { return option.Name == label })
+		if index < 0 {
+			return false
+		}
+		*facet.value = facet.options[index].Value
+	}
+	query.FacetLabel = false
+	return true
 }

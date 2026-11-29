@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/SiIverAsh/otoha/internal/asmr18"
 	"github.com/SiIverAsh/otoha/internal/db"
 	"github.com/a-h/templ"
 	"golang.org/x/text/language"
@@ -15,15 +16,26 @@ import (
 
 // CatalogQuery is the state shared by catalog routes and controls.
 type CatalogQuery struct {
-	Query   string
-	View    string
-	Options db.ListWorksOptions
+	Query      string
+	View       string
+	Category   string
+	FacetLabel bool
+	Options    db.ListWorksOptions
+}
+
+// Online reports whether the controls describe a live source page.
+func (query CatalogQuery) Online() bool {
+	return query.Options.Source == db.ASMRoneSource || query.Options.Source == db.ASMR18Source
 }
 
 // HasFilters reports whether the browser has narrowed the catalog.
 func (query CatalogQuery) HasFilters() bool {
+	return query.Options.Source != db.AllWorkSources || query.hasWorkFilters()
+}
+
+func (query CatalogQuery) hasWorkFilters() bool {
 	opts := query.Options
-	return query.Query != "" || opts.Source != db.AllWorkSources ||
+	return query.Query != "" ||
 		opts.Circle != "" || opts.VA != "" || opts.Tag != "" ||
 		opts.Progress != "" || opts.SubtitleOnly || opts.StorageID > 0
 }
@@ -33,17 +45,27 @@ func (query CatalogQuery) Values() url.Values {
 	opts := query.Options
 	values := url.Values{
 		"age":       {opts.AgeMode},
+		"source":    {string(opts.Source)},
 		"view":      {query.View},
 		"sort_by":   {opts.SortBy},
 		"sort_desc": {strconv.FormatBool(opts.SortDesc)},
 	}
+	if opts.Source == db.AllWorkSources {
+		values.Set("source", "all")
+	}
 	for key, value := range map[string]string{
-		"q": query.Query, "source": string(opts.Source), "circle": opts.Circle,
+		"q": query.Query, "circle": opts.Circle,
 		"va": opts.VA, "tag": opts.Tag, "progress": opts.Progress,
 	} {
 		if value != "" {
 			values.Set(key, value)
 		}
+	}
+	if opts.Source == db.ASMR18Source && query.Category != "" {
+		values.Set("category", query.Category)
+	}
+	if query.FacetLabel {
+		values.Set("facet_label", "1")
 	}
 	if opts.Page > 1 {
 		values.Set("page", strconv.Itoa(opts.Page))
@@ -74,6 +96,8 @@ func (query CatalogQuery) Reset() CatalogQuery {
 	opts.Circle, opts.VA, opts.Tag, opts.Progress = "", "", "", ""
 	opts.SubtitleOnly = false
 	opts.StorageID = 0
+	query.Category = ""
+	query.FacetLabel = false
 	return query
 }
 
@@ -81,6 +105,7 @@ func (query CatalogQuery) Reset() CatalogQuery {
 func (query CatalogQuery) BrowseURL(path string) string {
 	browse := query.Reset()
 	browse.Options.Source = query.Options.Source
+	browse.Category = query.Category
 	return browse.URL(path)
 }
 
@@ -101,6 +126,7 @@ func (query CatalogQuery) ReverseSort() CatalogQuery {
 func (query CatalogQuery) facetURL(kind, value string) string {
 	facet := query.Reset()
 	facet.Options.Source = query.Options.Source
+	facet.Category = query.Category
 	switch kind {
 	case "circle":
 		facet.Options.Circle = value
@@ -143,6 +169,40 @@ func CatalogSortOptions() []CatalogOption {
 		{Value: "dl_count", Label: "销量"},
 		{Value: "workno", Label: "作品号"},
 	}
+}
+
+// SortOptions returns the orders supported by the current catalog.
+func (query CatalogQuery) SortOptions() []CatalogOption {
+	if !query.Online() {
+		return CatalogSortOptions()
+	}
+	if query.Options.Source == db.ASMR18Source {
+		return nil
+	}
+	return []CatalogOption{
+		{Value: "release_date", Label: "发售日期"},
+		{Value: "created_at", Label: "源站收录时间"},
+		{Value: "rating", Label: "评分"},
+		{Value: "dl_count", Label: "销量"},
+	}
+}
+
+func (query CatalogQuery) sourceLabel() string {
+	if query.Options.Source == db.ASMR18Source {
+		return "ASMR18"
+	}
+	return "ASMR.one"
+}
+
+func (query CatalogQuery) categoryOptions() []CatalogOption {
+	options := make([]CatalogOption, 0, 3)
+	if query.Options.AgeMode != "r18" {
+		options = append(options, CatalogOption{Value: "allages", Label: "全年龄"})
+	}
+	if query.Options.AgeMode == "r18" || query.Options.AgeMode == "all" {
+		options = append(options, CatalogOption{Value: "boys", Label: "男性向"}, CatalogOption{Value: "girls", Label: "女性向"})
+	}
+	return options
 }
 
 // IsCatalogSort reports whether the sort value is available in the web controls.
@@ -193,17 +253,27 @@ func ProgressLabel(progress string) string {
 	return "-"
 }
 
+// CatalogFacet carries a display name and the value accepted by its source.
+type CatalogFacet struct {
+	Name  string
+	Value string
+	Count int
+}
+
 // CatalogData holds the rendered works, facets, and playback history.
 type CatalogData struct {
-	Query          CatalogQuery
-	Works          []db.Work
-	Recent         []db.HistoryEntry
-	Circles        []db.FacetCount
-	VAs            []db.FacetCount
-	Tags           []db.FacetCount
-	Total          int
-	SearchDegraded bool
-	SearchWarning  string
+	Query             CatalogQuery
+	Works             []db.Work
+	Recent            []db.HistoryEntry
+	Circles           []CatalogFacet
+	VAs               []CatalogFacet
+	Tags              []CatalogFacet
+	Total             int
+	SearchDegraded    bool
+	SearchWarning     string
+	OnlineHasNext     bool
+	OnlineError       bool
+	FacetsUnavailable bool
 }
 
 func (data CatalogData) totalPages() int {
@@ -213,6 +283,44 @@ func (data CatalogData) totalPages() int {
 // CoverURL returns a same-origin URL for the specified work's cover.
 func CoverURL(workno string) string {
 	return "/api/cover/" + url.PathEscape(workno)
+}
+
+func onlineCoverURL(raw string) string {
+	cover, err := url.ParseRequestURI(strings.TrimSpace(raw))
+	if err != nil || cover.Scheme != "https" || cover.Hostname() == "" || cover.User != nil {
+		return ""
+	}
+	return cover.String()
+}
+
+func (data CatalogData) coverURL(work db.Work) string {
+	if data.Query.Online() {
+		return onlineCoverURL(work.CoverURL)
+	}
+	return CoverURL(work.Workno)
+}
+
+// OnlineWorkCategory returns the category in an ASMR18 work's canonical URL.
+func OnlineWorkCategory(work db.Work) string {
+	canonical, err := asmr18.PageURL(work.SourceURL)
+	if err != nil {
+		return ""
+	}
+	category, _, _ := strings.Cut(strings.TrimPrefix(canonical, asmr18.BaseURL+"/"), "/")
+	return category
+}
+
+func catalogLiveAttributes(query CatalogQuery, work db.Work) templ.Attributes {
+	if !query.Online() {
+		return nil
+	}
+	attributes := templ.Attributes{"data-live-source": string(query.Options.Source)}
+	if query.Options.Source == db.ASMR18Source {
+		if category := OnlineWorkCategory(work); category != "" {
+			attributes["data-live-category"] = category
+		}
+	}
+	return attributes
 }
 
 // CatalogLinkAttributes enables fragment navigation with a full-page link fallback.
@@ -283,9 +391,19 @@ type favoriteWork struct {
 	Rating         float64  `json:"rating"`
 	Progress       string   `json:"progress"`
 	TrackCount     int      `json:"track_count"`
+	LiveSource     string   `json:"live_source,omitempty"`
+	LiveCategory   string   `json:"live_category,omitempty"`
+	CoverURL       string   `json:"cover_url,omitempty"`
 }
 
-func favoriteWorkJSON(work db.Work) (string, error) {
+func favoriteWorkJSON(work db.Work, source db.WorkSource) (string, error) {
+	var cover, category string
+	if source != db.AllWorkSources {
+		cover = onlineCoverURL(work.CoverURL)
+	}
+	if source == db.ASMR18Source {
+		category = OnlineWorkCategory(work)
+	}
 	return templ.JSONString(favoriteWork{
 		Workno: work.Workno, Title: work.Title, CircleName: work.CircleName,
 		AgeCategory: work.AgeCategory, ASMRoneID: work.AsmrOneID,
@@ -293,5 +411,6 @@ func favoriteWorkJSON(work db.Work) (string, error) {
 		VAs: work.VAs, Tags: work.Tags, HasSubtitle: work.HasSubtitle,
 		ReleaseDate: work.ReleaseDate, CreatedAt: work.CreatedAt, DLCount: work.DLCount,
 		Rating: work.Rating, Progress: work.Progress, TrackCount: work.TrackCount,
+		LiveSource: string(source), LiveCategory: category, CoverURL: cover,
 	})
 }

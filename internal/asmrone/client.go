@@ -157,6 +157,28 @@ func (c *Client) getWorkInfo(ctx context.Context, base, wno string) (*workInfoRe
 
 // FetchWorksPage retrieves a paginated catalog page from GET /api/works across mirrors.
 func (c *Client) FetchWorksPage(ctx context.Context, page, pageSize int, order, sortDir string, subtitleOnly bool) ([]*dlsite.Metadata, PaginationInfo, error) {
+	query := url.Values{}
+	if subtitleOnly {
+		query.Set("subtitle", "1")
+	}
+	return c.fetchWorksPage(ctx, "/api/works", page, pageSize, order, sortDir, query)
+}
+
+// SearchWorksPage retrieves a page of upstream search results, including filter-only searches.
+func (c *Client) SearchWorksPage(ctx context.Context, keyword string, page, pageSize int, order, sortDir string, subtitleOnly bool) ([]*dlsite.Metadata, PaginationInfo, error) {
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" || keyword == "." || keyword == ".." {
+		return nil, PaginationInfo{}, fmt.Errorf("asmrone: invalid search keyword")
+	}
+	query := url.Values{"includeTranslationWorks": {"false"}}
+	if subtitleOnly {
+		query.Set("subtitle", "1")
+	}
+	endpoint := "/api/search/" + url.PathEscape(keyword)
+	return c.fetchWorksPage(ctx, endpoint, page, pageSize, order, sortDir, query)
+}
+
+func (c *Client) fetchWorksPage(ctx context.Context, endpoint string, page, pageSize int, order, sortDir string, query url.Values) ([]*dlsite.Metadata, PaginationInfo, error) {
 	if page <= 0 {
 		page = 1
 	}
@@ -170,15 +192,11 @@ func (c *Client) FetchWorksPage(ctx context.Context, page, pageSize int, order, 
 		sortDir = "asc"
 	}
 
-	q := url.Values{}
-	q.Set("order", order)
-	q.Set("sort", sortDir)
-	q.Set("page", strconv.Itoa(page))
-	q.Set("pageSize", strconv.Itoa(pageSize))
-	if subtitleOnly {
-		q.Set("subtitle", "1")
-	}
-	suffix := "/api/works?" + q.Encode()
+	query.Set("order", order)
+	query.Set("sort", sortDir)
+	query.Set("page", strconv.Itoa(page))
+	query.Set("pageSize", strconv.Itoa(pageSize))
+	suffix := endpoint + "?" + query.Encode()
 
 	var lastErr error
 	for _, base := range c.opts.BaseURLs {
@@ -209,7 +227,7 @@ func (c *Client) FetchWorksPage(ctx context.Context, page, pageSize int, order, 
 		}
 		return items, pageResp.Pagination, nil
 	}
-	return nil, PaginationInfo{}, fmt.Errorf("asmrone: FetchWorksPage(%d) failed across all mirrors: %w", page, lastErr)
+	return nil, PaginationInfo{}, fmt.Errorf("asmrone: fetch works page %d across mirrors: %w", page, lastErr)
 }
 
 // FetchTracks retrieves and flattens GET /api/tracks/{numericID} across mirrors,

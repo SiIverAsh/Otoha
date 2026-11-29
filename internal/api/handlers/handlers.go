@@ -53,6 +53,9 @@ type API struct {
 	Cfg     *config.Config
 	Tasks   TaskRunner
 	Auth    AuthCallbacks
+
+	asmrOneFacets onlineFacetCache
+	asmr18Facets  onlineFacetCache
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

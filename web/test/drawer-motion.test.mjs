@@ -93,6 +93,7 @@ function loadDrawer({ reducedMotion = false } = {}) {
 
   const app = drawerScript.runInNewContext({
     Audio: EventTarget,
+    URLSearchParams,
     document: {
       addEventListener,
       body: { addEventListener },

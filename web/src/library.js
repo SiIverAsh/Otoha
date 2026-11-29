@@ -19,6 +19,9 @@ function normalizeWork(work) {
     asmrone_id: work.asmrone_id,
     source_type: work.source_type,
     source_url: typeof work.source_url === "string" ? work.source_url : undefined,
+    cover_url: typeof work.cover_url === "string" ? work.cover_url : undefined,
+    live_source: work.live_source,
+    live_category: work.live_category,
     original_workno: typeof work.original_workno === "string" ? work.original_workno : undefined,
     vas: Array.isArray(work.vas) ? work.vas.filter((name) => typeof name === "string") : [],
     tags: Array.isArray(work.tags)
@@ -40,6 +43,8 @@ function normalizeTrack(track) {
     workno: track.workno,
     workTitle: track.workTitle,
     workVas: Array.isArray(track.workVas) ? track.workVas.filter((name) => typeof name === "string") : [],
+    live_source: track.live_source,
+    live_category: track.live_category,
     title: track.title,
     rel_path: typeof track.rel_path === "string" ? track.rel_path : "",
     duration: track.duration,

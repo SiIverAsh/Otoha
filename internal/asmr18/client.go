@@ -226,17 +226,11 @@ func (c *Client) ProbeMediaDuration(ctx context.Context, mediaURL string) (float
 
 // List returns unique RJ work pages from one category page, following only its primary list.
 func (c *Client) List(ctx context.Context, category string, page int) ([]string, bool, error) {
-	if category != "boys" && category != "girls" && category != "allages" {
-		return nil, false, fmt.Errorf("invalid ASMR18 category")
+	location, err := catalogPageURL(category, page)
+	if err != nil {
+		return nil, false, err
 	}
-	if page < 1 {
-		return nil, false, fmt.Errorf("invalid page")
-	}
-	u := BaseURL + "/" + category + "/"
-	if page > 1 {
-		u += fmt.Sprintf("page/%d/", page)
-	}
-	b, err := c.get(ctx, u)
+	b, err := c.get(ctx, location.String())
 	if err != nil {
 		return nil, false, err
 	}

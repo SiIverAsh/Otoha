@@ -87,7 +87,7 @@ func TestCatalogHTMLNavigation(t *testing.T) {
 	}
 
 	t.Run("server-rendered search paginates through HTMX links", func(t *testing.T) {
-		document, body := getPage(t, "/?q=Moon&source=asmrone&sort_by=workno&sort_desc=false&page_size=1", false)
+		document, body := getPage(t, "/?q=Moon&source=all&sort_by=workno&sort_desc=false&page_size=1", false)
 		if !strings.HasPrefix(body, "<!doctype html>") && !strings.HasPrefix(body, "<!DOCTYPE html>") {
 			t.Fatal("expected full HTML document")
 		}
@@ -121,7 +121,7 @@ func TestCatalogHTMLNavigation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for key, want := range map[string]string{"q": "Moon", "source": "asmrone", "page": "2", "page_size": "1", "sort_by": "workno", "sort_desc": "false"} {
+		for key, want := range map[string]string{"q": "Moon", "source": "all", "page": "2", "page_size": "1", "sort_by": "workno", "sort_desc": "false"} {
 			if got := nextURL.Query().Get(key); got != want {
 				t.Fatalf("next page %s = %q, want %q", key, got, want)
 			}
@@ -135,10 +135,30 @@ func TestCatalogHTMLNavigation(t *testing.T) {
 		}
 	})
 
+	t.Run("media library pagination preserves the explicit source", func(t *testing.T) {
+		for _, source := range []string{"", "all"} {
+			document, _ := getPage(t, "/?source="+source+"&sort_by=workno&sort_desc=false&page_size=1", false)
+			if got := document.Find(".work-card-title").Text(); got != title {
+				t.Fatalf("library using source=%q renders first work %q, want %q", source, got, title)
+			}
+			nextURL, err := url.Parse(document.Find(".pagination a").AttrOr("href", ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := nextURL.Query().Get("source"); got != "all" {
+				t.Fatalf("library pagination source = %q, want all", got)
+			}
+			fragment, _ := getPage(t, nextURL.String(), true)
+			if got := fragment.Find(".work-card-title").Text(); got != "Moon Second" {
+				t.Fatalf("library next page renders title %q, want Moon Second", got)
+			}
+		}
+	})
+
 	t.Run("fuzzy keyword search honors filters in HTML and JSON", func(t *testing.T) {
 		for _, keyword := range []string{"Moo", "Mooon"} {
 			t.Run(keyword, func(t *testing.T) {
-				params := url.Values{"q": {keyword + " -Second"}, "source": {"asmrone"}}
+				params := url.Values{"q": {keyword + " -Second"}, "source": {"all"}, "circle": {facet}}
 				document, _ := getPage(t, "/?"+params.Encode(), true)
 				titles := document.Find(".work-card-title")
 				if titles.Length() != 1 || titles.Text() != title {
@@ -178,7 +198,7 @@ func TestCatalogHTMLNavigation(t *testing.T) {
 		}
 		for key, label := range map[string]string{"circle": "全部社团", "va": "全部声优", "tag": "全部标签"} {
 			selectInput := filters.Find("select[name=" + key + "]")
-			if _, hasSearch := selectInput.Attr("data-dropdown-search"); hasSearch != (key == "circle" || key == "va") {
+			if _, hasSearch := selectInput.Attr("data-dropdown-search"); !hasSearch {
 				t.Fatalf("unexpected dropdown search availability for %s", key)
 			}
 			defaultOption := selectInput.Find("option[value='']")
@@ -207,7 +227,7 @@ func TestCatalogHTMLNavigation(t *testing.T) {
 			{path: "/people", selector: ".facet-grid a", param: "va"},
 			{path: "/tags", selector: ".tag-wall a", param: "tag"},
 		} {
-			document, _ := getPage(t, testCase.path+"?view=table&age=general&source=asmrone&page=4&q=Moon", false)
+			document, _ := getPage(t, testCase.path+"?view=table&age=general&source=all&page=4&q=Moon", false)
 			link := document.Find(testCase.selector).First()
 			if got := link.Find(".facet-name").Text(); got != facet {
 				t.Fatalf("%s facet title = %q, want %q", testCase.path, got, facet)
@@ -218,7 +238,7 @@ func TestCatalogHTMLNavigation(t *testing.T) {
 			}
 			query := href.Query()
 			if href.Path != "/" || query.Get(testCase.param) != facet || query.Get("view") != "table" ||
-				query.Get("age") != "general" || query.Get("source") != "asmrone" || query.Has("page") || query.Has("q") {
+				query.Get("age") != "general" || query.Get("source") != "all" || query.Has("page") || query.Has("q") {
 				t.Fatalf("unexpected %s facet link %s", testCase.path, href)
 			}
 		}
@@ -232,7 +252,7 @@ func TestCatalogHTMLNavigation(t *testing.T) {
 			t.Fatal("view cookie did not select the compact table")
 		}
 		assertCatalogExternalLink(t, table.Find("tr[data-workno=RJ100001] .dlsite-link"), "RJ100001")
-		explicit, _ := getPage(t, "/?view=grid", false, preference)
+		explicit, _ := getPage(t, "/?source=all&view=grid", false, preference)
 		if explicit.Find(".card-grid").Length() != 1 {
 			t.Fatal("explicit view did not override table preference")
 		}
@@ -261,7 +281,7 @@ func TestCatalogHTMLNavigation(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		document, _ := getPage(t, "/", false)
+		document, _ := getPage(t, "/?source=all", false)
 		resume := document.Find(".recent-chip[data-action=resume-recent]")
 		var entry db.HistoryEntry
 		if err := json.Unmarshal([]byte(resume.AttrOr("data-entry", "")), &entry); err != nil {
@@ -276,7 +296,7 @@ func TestCatalogHTMLNavigation(t *testing.T) {
 			t.Fatalf("unexpected recent playback data: %+v, queue %+v", entry, queue)
 		}
 
-		filtered, _ := getPage(t, "/?source=asmrone", true)
+		filtered, _ := getPage(t, "/?q=Moon&source=all", true)
 		if filtered.Find(".recent-chip").Length() != 0 {
 			t.Fatal("filtered results should not include the recent strip")
 		}

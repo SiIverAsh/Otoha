@@ -72,11 +72,11 @@ func TestFullRouterEndpointsAuthWebDAVBeaconAndVacuum(t *testing.T) {
 	defer srv.Close()
 
 	// 1. The document includes catalog data before any browser JavaScript runs.
-	document := performWebRequest(router, http.MethodGet, "/", false, nil)
+	document := performWebRequest(router, http.MethodGet, "/?source=all", false, nil)
 	if document.Code != http.StatusOK ||
 		!strings.Contains(document.Body.String(), "音葉テスト作品") ||
 		!strings.Contains(document.Body.String(), `id="player-region"`) {
-		t.Fatalf("GET / did not include document shell and works: %d", document.Code)
+		t.Fatalf("GET /?source=all did not include document shell and works: %d", document.Code)
 	}
 	fragment := performWebRequest(router, http.MethodGet, "/?q="+url.QueryEscape("音葉テスト作品"), true, nil)
 	if fragment.Code != http.StatusOK ||

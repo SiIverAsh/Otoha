@@ -34,7 +34,11 @@ templ Catalog(data CatalogData) {
 			} else {
 				<h1>发现作品</h1>
 			}
-			<span class="page-count">{ catalogCount(data.Total) }</span>
+			if data.Query.Online() {
+				<span class="page-count">{ data.Query.sourceLabel() } · 本页 { catalogCount(len(data.Works)) }</span>
+			} else {
+				<span class="page-count">{ catalogCount(data.Total) }</span>
+			}
 		</div>
 		<div class="page-actions">
 			<div class="view-toggle" aria-label="作品显示方式">
@@ -47,15 +51,31 @@ templ Catalog(data CatalogData) {
 		@catalogRecent(data)
 	}
 	@catalogFilters(data)
-	if len(data.Works) == 0 {
+	@catalogFacetStatus(data)
+	if data.OnlineError {
+		<div class="empty-state" role="alert">
+			@Icon("headphones")
+			<h2>暂时无法加载在线目录</h2>
+			<a { CatalogLinkAttributes(data.Query.URL("/"))... } class="button-link primary">重试</a>
+		</div>
+	} else if len(data.Works) == 0 {
 		@catalogEmpty(data.Query)
 	} else if data.Query.View == "table" {
-		@catalogTable(data.Works)
+		@catalogTable(data)
 	} else {
-		@catalogGrid(data.Works)
+		@catalogGrid(data)
 	}
-	if data.totalPages() > 1 || data.Query.Options.Page > 1 {
+	if data.OnlineHasNext || data.totalPages() > 1 || data.Query.Options.Page > 1 {
 		@catalogPagination(data)
+	}
+}
+
+templ catalogFacetStatus(data CatalogData) {
+	if data.FacetsUnavailable {
+		<p class="banner-warn" role="status">
+			部分源站筛选选项暂未加载。
+			<a { CatalogLinkAttributes(data.Query.URL(""))... } class="button-link">重试</a>
+		</p>
 	}
 }
 
@@ -117,9 +137,9 @@ templ catalogFilters(data CatalogData) {
 		hx-swap="innerHTML"
 		hx-push-url="true"
 	>
-		@CatalogHiddenFields(data.Query, "page", "source", "age", "progress", "circle", "va", "tag")
+		@CatalogHiddenFields(data.Query, "page", "source", "age", "category", "progress", "circle", "va", "tag")
 		<select id="filter-source" name="source" aria-label="音源">
-			<option value="" selected?={ opts.Source == db.AllWorkSources }>全部音源</option>
+			<option value="all" selected?={ opts.Source == db.AllWorkSources }>本地媒体库</option>
 			<option value="asmrone" selected?={ opts.Source == db.ASMRoneSource }>ASMR.one</option>
 			<option value="asmr18" selected?={ opts.Source == db.ASMR18Source }>ASMR18</option>
 		</select>
@@ -128,6 +148,15 @@ templ catalogFilters(data CatalogData) {
 				<option value={ option.Value } selected?={ opts.AgeMode == option.Value }>{ option.Label }</option>
 			}
 		</select>
+		if opts.Source == db.ASMR18Source {
+			<select id="filter-source-category" name="category" aria-label="ASMR18 分类">
+				for _, option := range data.Query.categoryOptions() {
+					<option value={ option.Value } selected?={ data.Query.Category == option.Value }>{ option.Label }</option>
+				}
+			</select>
+		} else if data.Query.Category != "" {
+			<input type="hidden" name="category" value={ data.Query.Category }/>
+		}
 		<select id="filter-progress" name="progress" aria-label="收听进度">
 			<option value="" selected?={ opts.Progress == "" }>全部进度</option>
 			for _, option := range CatalogProgressOptions()[1:] {
@@ -137,65 +166,89 @@ templ catalogFilters(data CatalogData) {
 		@facetSelect("circle", "社团", opts.Circle, data.Circles)
 		@facetSelect("va", "声优", opts.VA, data.VAs)
 		@facetSelect("tag", "标签", opts.Tag, data.Tags)
-		<a
-			{ CatalogLinkAttributes(data.Query.subtitleURL())... }
-			class={ "button-link", templ.KV("active", opts.SubtitleOnly) }
-			if opts.SubtitleOnly {
-				aria-current="true"
-				aria-label="显示带字幕和不带字幕的作品"
-			}
-		>
-			@Icon("captions")
-			带字幕
-		</a>
-		if data.Query.HasFilters() {
-			<a { CatalogLinkAttributes(data.Query.Reset().URL("/"))... } class="button-link" data-clear-work-filters>清除筛选</a>
+		if opts.Source == db.ASMR18Source {
+			<button type="button" class="button-link" disabled title="ASMR18 目录未提供字幕筛选" aria-label="带字幕（ASMR18 目录未提供字幕筛选）">
+				@Icon("captions")
+				带字幕
+			</button>
+		} else {
+			<a
+				{ CatalogLinkAttributes(data.Query.subtitleURL())... }
+				class={ "button-link", templ.KV("active", opts.SubtitleOnly) }
+				if opts.SubtitleOnly {
+					aria-current="true"
+					aria-label="显示带字幕和不带字幕的作品"
+				}
+			>
+				@Icon("captions")
+				带字幕
+			</a>
+		}
+		if data.Query.hasWorkFilters() {
+			<a { CatalogLinkAttributes(data.Query.BrowseURL("/"))... } class="button-link" data-clear-work-filters>清除筛选</a>
 		}
 		<noscript><button type="submit">筛选</button></noscript>
 	</form>
 }
 
-templ facetSelect(kind, label, selected string, entries []db.FacetCount) {
+templ facetSelect(kind, label, selected string, entries []CatalogFacet) {
 	<select
 		id={ "filter-" + kind }
 		name={ kind }
 		aria-label={ label }
-		title={ displayOr(selected, "全部" + label) }
-		data-dropdown-search?={ kind == "circle" || kind == "va" }
+		data-dropdown-search
 	>
 		<option value="" data-count={ strconv.Itoa(len(entries)) } selected?={ selected == "" }>全部{ label }</option>
-		if selected != "" && !slices.ContainsFunc(entries, func(entry db.FacetCount) bool { return entry.Name == selected }) {
+		if selected != "" && !slices.ContainsFunc(entries, func(entry CatalogFacet) bool { return entry.Value == selected }) {
 			<option value={ selected } selected>{ selected }</option>
 		}
 		for _, entry := range entries {
-			<option value={ entry.Name } data-count={ strconv.Itoa(entry.Count) } selected?={ selected == entry.Name }>{ entry.Name }</option>
+			<option
+				value={ entry.Value }
+				selected?={ selected == entry.Value }
+				if entry.Count > 0 {
+					data-count={ strconv.Itoa(entry.Count) }
+				}
+			>{ entry.Name }</option>
 		}
 	</select>
 }
 
 templ catalogEmpty(query CatalogQuery) {
 	<div class="empty-state">
-		if query.HasFilters() {
+		if query.Online() {
+			@Icon("search")
+			<h2>本页没有符合条件的作品</h2>
+		} else if query.HasFilters() {
 			@Icon("search")
 			<h2>暂无匹配作品</h2>
 			<p>试试其他关键词或调整筛选条件。</p>
 		} else {
 			@Icon("headphones")
 			<h2>作品库为空</h2>
-			<p>在设置中添加音源或扫描本地存储。</p>
+			<p>在音源菜单选择在线目录，或扫描本地存储。</p>
 			<a { CatalogLinkAttributes(query.BrowseURL("/settings"))... } class="button-link primary">打开设置</a>
 		}
 	</div>
 }
 
-templ catalogGrid(works []db.Work) {
+templ catalogGrid(data CatalogData) {
 	<div class="card-grid">
-		for _, work := range works {
+		for _, work := range data.Works {
 			<article class="work-card" data-work-card={ work.Workno }>
-				<button type="button" class="work-card-open" data-action="open-work" data-workno={ work.Workno } aria-label={ "查看 " + work.Title }>
+				<button
+					type="button"
+					class="work-card-open"
+					data-action="open-work"
+					data-workno={ work.Workno }
+					aria-label={ "查看 " + work.Title }
+					{ catalogLiveAttributes(data.Query, work)... }
+				>
 					<span class="work-cover">
 						@Icon("headphones")
-						<img src={ CoverURL(work.Workno) } alt="" loading="lazy" decoding="async"/>
+						if cover := data.coverURL(work); cover != "" {
+							<img src={ cover } alt="" loading="lazy" decoding="async"/>
+						}
 						<span class="cover-overlay"><span class="cover-play">@Icon("chevron-right")</span></span>
 					</span>
 					<span class="work-card-body">
@@ -219,7 +272,7 @@ templ catalogGrid(works []db.Work) {
 						}
 					</span>
 				</button>
-				@FavoriteButton(work, "icon-button card-favorite")
+				@favoriteButton(work, "icon-button card-favorite", data.Query.Options.Source)
 				@DLsiteLink(work, "card-dlsite", "")
 			</article>
 		}
@@ -228,12 +281,16 @@ templ catalogGrid(works []db.Work) {
 
 // FavoriteButton renders the control for the client-side collection.
 templ FavoriteButton(work db.Work, className string) {
+	@favoriteButton(work, className, db.AllWorkSources)
+}
+
+templ favoriteButton(work db.Work, className string, source db.WorkSource) {
 	<button
 		type="button"
 		class={ className }
 		data-action="toggle-favorite"
 		data-workno={ work.Workno }
-		data-work={ favoriteWorkJSON(work) }
+		data-work={ favoriteWorkJSON(work, source) }
 		aria-label="收藏作品"
 		aria-pressed="false"
 		title="收藏作品"
@@ -242,7 +299,7 @@ templ FavoriteButton(work db.Work, className string) {
 	</button>
 }
 
-templ catalogTable(works []db.Work) {
+templ catalogTable(data CatalogData) {
 	<div class="table-scroll">
 		<table class="compact-table works-table">
 			<thead>
@@ -259,13 +316,25 @@ templ catalogTable(works []db.Work) {
 				</tr>
 			</thead>
 			<tbody>
-				for _, work := range works {
-					<tr data-action="open-work" data-workno={ work.Workno } data-work-card={ work.Workno } title={ tableWorkTooltip(work) }>
+				for _, work := range data.Works {
+					<tr
+						data-action="open-work"
+						data-workno={ work.Workno }
+						data-work-card={ work.Workno }
+						title={ tableWorkTooltip(work) }
+						{ catalogLiveAttributes(data.Query, work)... }
+					>
 						<td class="mono">{ work.Workno }</td>
 						<td>@AgeBadge(work.AgeCategory)</td>
 						<td class="work-title-cell">
 							<div class="table-work-entry">
-								<button type="button" class="table-work-title" data-action="open-work" data-workno={ work.Workno }>
+								<button
+									type="button"
+									class="table-work-title"
+									data-action="open-work"
+									data-workno={ work.Workno }
+								{ catalogLiveAttributes(data.Query, work)... }
+								>
 									if work.HasSubtitle {
 										<span class="badge badge-sfw">字</span>
 									}
@@ -282,7 +351,13 @@ templ catalogTable(works []db.Work) {
 							}
 						</td>
 						<td>{ ProgressLabel(work.Progress) }</td>
-						<td>{ strconv.Itoa(work.TrackCount) }</td>
+						<td>
+							if data.Query.Online() {
+								-
+							} else {
+								{ strconv.Itoa(work.TrackCount) }
+							}
+						</td>
 						<td class="mono">{ displayOr(work.ReleaseDate, "-") }</td>
 					</tr>
 				}
@@ -293,17 +368,25 @@ templ catalogTable(works []db.Work) {
 
 templ catalogPagination(data CatalogData) {
 	{{ page, totalPages := data.Query.Options.Page, data.totalPages() }}
+	{{ previous, next := min(page-1, totalPages), page < totalPages }}
+	if data.Query.Online() {
+		{{ previous, next = page-1, data.OnlineHasNext }}
+	}
 	<nav class="pagination" aria-label="作品页码">
 		if page > 1 {
-			<a { CatalogLinkAttributes(data.Query.pageURL(min(page-1, totalPages)))... } class="button-link">
+			<a { CatalogLinkAttributes(data.Query.pageURL(previous))... } class="button-link">
 				@Icon("chevron-left")
 				上一页
 			</a>
 		} else {
 			<button type="button" disabled>@Icon("chevron-left") 上一页</button>
 		}
-		<span>第 { strconv.Itoa(page) } / { strconv.Itoa(totalPages) } 页</span>
-		if page < totalPages {
+		if data.Query.Online() {
+			<span>第 { strconv.Itoa(page) } 页</span>
+		} else {
+			<span>第 { strconv.Itoa(page) } / { strconv.Itoa(totalPages) } 页</span>
+		}
+		if next {
 			<a { CatalogLinkAttributes(data.Query.pageURL(page+1))... } class="button-link">
 				下一页
 				@Icon("chevron-right")
@@ -325,6 +408,7 @@ templ CatalogIndex(data CatalogData, tab string) {
 			}
 		</div>
 	</div>
+	@catalogFacetStatus(data)
 	if tab == "tags" {
 		@catalogFacetSection(data.Query, "tag", "标签", data.Tags)
 	} else {
@@ -333,7 +417,7 @@ templ CatalogIndex(data CatalogData, tab string) {
 	}
 }
 
-templ catalogFacetSection(query CatalogQuery, kind, label string, entries []db.FacetCount) {
+templ catalogFacetSection(query CatalogQuery, kind, label string, entries []CatalogFacet) {
 	{{ tagWall := kind == "tag" }}
 	<section>
 		if !tagWall {
@@ -345,11 +429,13 @@ templ catalogFacetSection(query CatalogQuery, kind, label string, entries []db.F
 			}
 			for _, entry := range entries {
 				<a
-					{ CatalogLinkAttributes(query.facetURL(kind, entry.Name))... }
+					{ CatalogLinkAttributes(query.facetURL(kind, entry.Value))... }
 					class={ "button-link", templ.KV("quick-tag", tagWall), templ.KV("facet-card", !tagWall) }
 				>
 					<span class="facet-name">{ entry.Name }</span>
-					<span class="facet-count">{ strconv.Itoa(entry.Count) }</span>
+					if entry.Count > 0 {
+						<span class="facet-count">{ strconv.Itoa(entry.Count) }</span>
+					}
 				</a>
 			}
 		</div>

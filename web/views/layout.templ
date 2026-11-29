@@ -33,13 +33,6 @@ func navigationItems() []navigationItem {
 	}
 }
 
-func (shell Shell) navigationURL(path string) string {
-	if path == "/" {
-		return shell.Query.Reset().URL(path)
-	}
-	return shell.Query.BrowseURL(path)
-}
-
 // Document wraps HTML in the persistent browser shell.
 templ Document(content templ.Component) {
 	<!DOCTYPE html>
@@ -90,14 +83,20 @@ templ PageFragment(shell Shell, content templ.Component) {
 }
 
 templ pageState(shell Shell) {
-	<span hidden data-page-tab={ shell.Tab } data-home-url={ shell.navigationURL("/") } data-browse-query={ shell.Query.BrowseURL("") } data-view={ shell.Query.View }></span>
+	<span
+		hidden
+		data-page-tab={ shell.Tab }
+		data-home-url={ shell.Query.BrowseURL("/") }
+		data-browse-query={ shell.Query.BrowseURL("") }
+		data-view={ shell.Query.View }
+	></span>
 }
 
 templ navigationLink(shell Shell, item navigationItem) {
 	<a
 		class="nav-item button-link"
 		title={ item.label }
-		href={ templ.URL(shell.navigationURL(item.path)) }
+		href={ templ.URL(shell.Query.BrowseURL(item.path)) }
 		data-nav-path={ item.path }
 		data-nav-tab={ item.tab }
 		hx-boost="true"
@@ -115,7 +114,7 @@ templ navigationLink(shell Shell, item navigationItem) {
 templ sidebar(shell Shell) {
 	<aside class="sidebar" id="library-sidebar" aria-hidden="false">
 		<div class="sidebar-brand">
-			<a class="brand button-link" href={ templ.URL(shell.navigationURL("/")) } data-nav-path="/" aria-label="Otoha 音声库" hx-boost="true" hx-target="#page-content" hx-swap="innerHTML">
+			<a class="brand button-link" href={ templ.URL(shell.Query.BrowseURL("/")) } data-nav-path="/" aria-label="Otoha 音声库" hx-boost="true" hx-target="#page-content" hx-swap="innerHTML">
 				<span class="brand-mark">@Icon("headphones")</span><span class="brand-name">Otoha</span>
 			</a>
 			<button type="button" class="icon-button sidebar-toggle" data-action="toggle-sidebar" aria-label="折叠为图标栏" aria-expanded="true" title="折叠为图标栏">
@@ -158,7 +157,20 @@ templ topbar(shell Shell, fragment bool) {
 		>
 			@Icon("menu")
 		</button>
-		<form class="search-box" id="search-form" role="search" method="get" action="/" hx-boost="true" hx-target="#page-content" hx-swap="innerHTML" hx-push-url="true">
+		<form
+			class="search-box"
+			id="search-form"
+			role="search"
+			method="get"
+			action="/"
+			hx-boost="true"
+			hx-target="#page-content"
+			hx-swap="innerHTML"
+			hx-push-url="true"
+			if shell.Query.Online() {
+				data-search-endpoint="/ui/search/online"
+			}
+		>
 			@Icon("search")
 			@CatalogHiddenFields(shell.Query, "q", "page")
 			<input
@@ -170,9 +182,13 @@ templ topbar(shell Shell, fragment bool) {
 				aria-autocomplete="list"
 				aria-controls="search-suggestions"
 				aria-expanded="false"
-				title="支持模糊匹配、空格交集、减号排除和引号短语"
 				aria-label="搜索作品"
-				placeholder="搜索标题、编号、声优…"
+				if shell.Query.Online() {
+					placeholder={ "搜索 " + shell.Query.sourceLabel() + " 在线作品…" }
+				} else {
+					placeholder="搜索标题、编号、声优…"
+					title="支持模糊匹配、空格交集、减号排除和引号短语"
+				}
 			/>
 			if shell.Query.Query != "" {
 				<a href={ templ.URL(shell.Query.WithoutSearch().URL("/")) } class="button-link icon-button search-clear" aria-label="清除搜索" title="清除搜索" hx-boost="true" hx-target="#page-content" hx-swap="innerHTML">@Icon("close")</a>
@@ -181,11 +197,11 @@ templ topbar(shell Shell, fragment bool) {
 			<div id="search-suggestions" class="search-suggestions" role="listbox" aria-label="匹配作品" hidden></div>
 		</form>
 		<div class="topbar-actions">
-			if shell.Tab == "works" {
+			if sortOptions := shell.Query.SortOptions(); shell.Tab == "works" && len(sortOptions) > 0 {
 				<form id="sort-form" action="/" method="get" hx-get="/" hx-trigger="change" hx-target="#page-content" hx-swap="innerHTML" hx-push-url="true">
 					@CatalogHiddenFields(shell.Query, "sort_by", "page")
 					<select id="filter-sort" name="sort_by" aria-label="作品排序">
-						for _, option := range CatalogSortOptions() {
+						for _, option := range sortOptions {
 							<option value={ option.Value } selected?={ shell.Query.Options.SortBy == option.Value }>{ option.Label }</option>
 						}
 					</select>

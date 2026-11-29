@@ -35,6 +35,17 @@ func (s *Store) ListAsmrOneWorknos(ctx context.Context) ([]string, error) {
 // SaveNewAsmrOneWork atomically imports a new ASMR.one binding and its tracks.
 // A binding added by another caller wins, and other sources keep their metadata.
 func (s *Store) SaveNewAsmrOneWork(ctx context.Context, meta *dlsite.Metadata, tracks []RemoteTrackInput, remoteFilesJSON string) (bool, error) {
+	return s.saveAsmrOneWork(ctx, meta, tracks, remoteFilesJSON, true)
+}
+
+// SaveAsmrOneWork saves the opened ASMR.one work and refreshes its tracks in
+// one transaction. Existing work metadata and other sources are preserved.
+func (s *Store) SaveAsmrOneWork(ctx context.Context, meta *dlsite.Metadata, tracks []RemoteTrackInput, remoteFilesJSON string) error {
+	_, err := s.saveAsmrOneWork(ctx, meta, tracks, remoteFilesJSON, false)
+	return err
+}
+
+func (s *Store) saveAsmrOneWork(ctx context.Context, meta *dlsite.Metadata, tracks []RemoteTrackInput, remoteFilesJSON string, onlyNew bool) (bool, error) {
 	workno := dlsite.NormalizeWorkno(meta.Workno)
 	if workno == "" || meta.AsmrOneID <= 0 || len(tracks) == 0 {
 		return false, fmt.Errorf("invalid ASMR.one import for %q: work number, source ID and audio tracks are required", meta.Workno)
@@ -54,7 +65,7 @@ func (s *Store) SaveNewAsmrOneWork(ctx context.Context, meta *dlsite.Metadata, t
 		}
 	case err != nil:
 		return false, err
-	case bound:
+	case bound && onlyNew:
 		return false, nil
 	}
 

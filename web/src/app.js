@@ -95,6 +95,7 @@ const notificationDuration = 4000;
 const notificationExitDuration = 180;
 const searchSuggestionDelay = 220;
 const searchSuggestionLimit = 6;
+const catalogFacetNames = ["circle", "va", "tag"];
 let searchSuggestions = null;
 
 async function api(path, opts = {}) {
@@ -662,7 +663,7 @@ function bindSearchSuggestions(form) {
     input.removeAttribute("aria-activedescendant");
   }
 
-  function createOption({ title, workno }, index) {
+  function createOption({ title, workno, live_source: liveSource, live_category: liveCategory }, index) {
     const option = document.createElement("button");
     option.type = "button";
     option.tabIndex = -1;
@@ -682,7 +683,7 @@ function bindSearchSuggestions(form) {
     option.addEventListener("click", () => {
       input.focus({ preventScroll: true });
       close();
-      openWorkDrawer(workno).catch(reportRequestError);
+      openWorkDrawer(workno, { liveSource, liveCategory }).catch(reportRequestError);
     });
     return option;
   }
@@ -696,7 +697,8 @@ function bindSearchSuggestions(form) {
     params.set("page", "1");
     params.set("page_size", String(searchSuggestionLimit));
     try {
-      const { items } = await api(`/api/search?${params}`, { signal: controller.signal });
+      const endpoint = form.dataset.searchEndpoint ?? "/api/search";
+      const { items } = await api(`${endpoint}?${params}`, { signal: controller.signal });
       if (request !== controller || !items?.length) return;
       list.replaceChildren(...items.map(createOption));
       list.hidden = false;
@@ -789,11 +791,17 @@ function refreshWorks() {
 let swappedDrawerRequest = 0;
 let drawerResponseStatus;
 
-async function openWorkDrawer(workno, { edit = false, preserveInput = false } = {}) {
+async function openWorkDrawer(workno, { edit = false, preserveInput = false, liveSource, liveCategory, cached = false, trackID } = {}) {
   const requestId = ++drawerRequestId;
   drawerResponseStatus = undefined;
-  const url = `/ui/works/${encodeURIComponent(workno)}${edit ? "?edit=1" : ""}`;
-  await window.htmx.ajax("GET", url, {
+  const query = new URLSearchParams();
+  if (edit) query.set("edit", "1");
+  if (liveSource) query.set("live_source", liveSource);
+  if (liveCategory) query.set("live_category", liveCategory);
+  if (!liveSource && Number.isSafeInteger(trackID) && trackID > 0) query.set("track_id", trackID);
+  const url = `/ui/works/${encodeURIComponent(workno)}${query.size ? "?" + query : ""}`;
+  const failureMessage = liveSource ? "无法从所选音源获取作品或音轨" : "无法打开作品详情";
+  await window.htmx.ajax(liveSource && !cached ? "POST" : "GET", url, {
     source: "#drawer-region",
     target: "#drawer-region",
     swap: "innerHTML",
@@ -802,15 +810,27 @@ async function openWorkDrawer(workno, { edit = false, preserveInput = false } = 
       "X-Otoha-Preserve-Input": preserveInput ? "1" : "0",
     },
   }).catch((error) => {
-    if (requestId === drawerRequestId) throw error ?? new Error("无法连接到作品详情");
+    if (requestId !== drawerRequestId) return;
+    if (!liveSource) throw error ?? new Error("无法连接到作品详情");
+    throw new Error(failureMessage, { cause: error });
   });
   if (requestId !== drawerRequestId) return null;
   if (swappedDrawerRequest !== requestId) {
-    const error = new Error("无法打开作品详情");
+    const error = new Error(failureMessage);
     error.status = drawerResponseStatus;
     throw error;
   }
   return state.detail;
+}
+
+function reopenWorkDrawer(options = {}) {
+  const work = state.detail;
+  return openWorkDrawer(work.workno, {
+    ...options,
+    liveSource: work.live_source,
+    liveCategory: work.live_category,
+    cached: true,
+  });
 }
 
 function isCurrentWorkDrawer(workno, requestId) {
@@ -985,7 +1005,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 async function resumeFromHistory(entry) {
-  const det = await openWorkDrawer(entry.workno);
+  const det = await openWorkDrawer(entry.workno, { trackID: entry.track_id });
   if (!det) return;
 
   const tracks = det.tracks || [];
@@ -1037,6 +1057,8 @@ function withWorkContext(tracks, work) {
     workno: work.workno,
     workTitle: work.title,
     workVas: work.vas || [],
+    live_source: work.live_source,
+    live_category: work.live_category,
   }));
 }
 
@@ -1110,6 +1132,20 @@ function renderDLsiteLink(work, className, text = "") {
     rel="noopener noreferrer" aria-label="${esc(label)}" title="${esc(label)}">${text ? `<span>${esc(text)}</span>` : ""}${icon("external")}</a>`;
 }
 
+function liveWorkAttributes(work) {
+  const source = work?.live_source;
+  if (source !== "asmrone" && source !== "asmr18") return "";
+  return ` data-live-source="${source}"${work.live_category ? ` data-live-category="${esc(work.live_category)}"` : ""}`;
+}
+
+function favoriteCoverURL(work) {
+  if (work.live_source && typeof work.cover_url === "string" && URL.canParse(work.cover_url)) {
+    const cover = new URL(work.cover_url);
+    if (cover.protocol === "https:" && !cover.username && !cover.password) return cover.href;
+  }
+  return `/api/cover/${encodeURIComponent(work.workno)}`;
+}
+
 function renderWorkGrid(works) {
   return `<div class="card-grid">
     ${works.map((work) => {
@@ -1117,10 +1153,10 @@ function renderWorkGrid(works) {
       const creators = [...new Set([work.circle_name, ...(work.vas || [])].filter(Boolean))].join(" · ");
       const tags = (work.tags || []).slice(0, 2);
       return `<article class="work-card${state.selectedWorkno === work.workno ? " selected" : ""}">
-        <button class="work-card-open" data-action="open-work" data-workno="${workno}" aria-label="查看 ${esc(work.title)}">
+        <button class="work-card-open" data-action="open-work" data-workno="${workno}"${liveWorkAttributes(work)} aria-label="查看 ${esc(work.title)}">
           <span class="work-cover">
             ${icon("headphones")}
-            <img src="/api/cover/${encodeURIComponent(work.workno)}" loading="lazy" decoding="async" alt="" />
+            <img src="${esc(favoriteCoverURL(work))}" loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="" />
             <span class="cover-overlay"><span class="cover-play">${icon("chevron-right")}</span></span>
           </span>
           <span class="work-card-body">
@@ -1291,8 +1327,9 @@ function renderPlayerHTML() {
   const cover = p.workno
     ? `<img src="/api/cover/${encodeURIComponent(p.workno)}" alt="" />`
     : icon("headphones");
+  const trackAttr = p.track ? ` data-track-id="${esc(p.track.id)}"` : "";
   const workDetailsAttrs = p.workno
-    ? `data-action="open-work" data-workno="${esc(p.workno)}" aria-controls="drawer-region" title="查看作品详情"`
+    ? `data-action="open-work" data-workno="${esc(p.workno)}"${liveWorkAttributes(p.track)}${trackAttr} data-live-cached="1" aria-controls="drawer-region" title="查看作品详情"`
     : "disabled";
   const credit = p.workVas.join(" / ") || p.workTitle;
   const subtitle = p.error || (p.showSubtitles ? p.activeSubtitle : "");
@@ -1724,6 +1761,19 @@ function afterDrawerSwap(target) {
   enhanceDropdowns(drawer, icon("chevron-down"));
 }
 
+document.addEventListener("htmx:configRequest", ({ detail }) => {
+  if (detail.elt.id !== "catalog-filters") return;
+  const control = detail.triggeringEvent?.target?.name;
+  const { parameters } = detail;
+  if (control === "source") {
+    for (const name of [...catalogFacetNames, "category", "facet_label", "storage_id", "subtitle_only"]) {
+      delete parameters[name];
+    }
+  } else if (catalogFacetNames.includes(control)) {
+    delete parameters.facet_label;
+  }
+});
+
 document.addEventListener("htmx:beforeSwap", ({ detail }) => {
   if (detail.target.classList.contains("login-wrap") && detail.xhr.status === 422) {
     detail.shouldSwap = true;
@@ -1922,7 +1972,12 @@ document.addEventListener("click", async (e) => {
         render();
         break;
       case "open-work":
-        await openWorkDrawer(target.dataset.workno);
+        await openWorkDrawer(target.dataset.workno, {
+          liveSource: target.dataset.liveSource,
+          liveCategory: target.dataset.liveCategory,
+          cached: target.dataset.liveCached === "1",
+          trackID: Number(target.dataset.trackId),
+        });
         break;
       case "close-drawer":
         closeWorkDrawer();
@@ -1936,8 +1991,28 @@ document.addEventListener("click", async (e) => {
         const query = state.tab === "works"
           ? new URLSearchParams(location.search)
           : new URLSearchParams(state.browseQuery);
-        if (query.get(facet) === target.dataset.val) query.delete(facet);
-        else query.set(facet, target.dataset.val);
+        const detailSource = keepDrawer ? state.detail?.live_source : undefined;
+        const activeSource = query.get("source") ?? new URLSearchParams(state.browseQuery).get("source");
+        const source = detailSource ?? activeSource;
+        const changingSource = detailSource && detailSource !== activeSource;
+        const currentValue = query.get(facet);
+        const option = document.getElementById(act)?.selectedOptions?.[0];
+        const toggled = !changingSource && (currentValue === target.dataset.val ||
+          (option?.value === currentValue && option.textContent === target.dataset.val));
+        if (source) query.set("source", source);
+        if (changingSource) {
+          for (const name of [...catalogFacetNames, "q", "category", "facet_label", "storage_id", "subtitle_only"]) {
+            query.delete(name);
+          }
+        }
+        if (detailSource === "asmr18" && state.detail.live_category) {
+          query.set("category", state.detail.live_category);
+        }
+        if (toggled) query.delete(facet);
+        else {
+          query.set(facet, target.dataset.val);
+          if (source === "asmr18" || detailSource === "asmrone") query.set("facet_label", "1");
+        }
         query.delete("page");
         await requestPage(`/?${query}`, { navigate: true, keepDrawer });
         break;
@@ -1964,7 +2039,8 @@ document.addEventListener("click", async (e) => {
         const work = state.detail;
         const track = work?.tracks?.find(({ id }) => id === Number(target.dataset.trackId));
         if (track) {
-          showPlaylistPicker({ ...track, workno: work.workno, workTitle: work.title, workVas: work.vas });
+          const [entry] = withWorkContext([track], work);
+          showPlaylistPicker(entry);
           render();
         }
         break;
@@ -2055,7 +2131,7 @@ document.addEventListener("click", async (e) => {
           body: { progress, rating, review },
         });
         if (isCurrentWorkDrawer(workno, requestId)) {
-          await openWorkDrawer(workno, { edit: isDrawerEditorOpen(), preserveInput: true });
+          await reopenWorkDrawer({ edit: isDrawerEditorOpen(), preserveInput: true });
         }
         await refreshWorks();
         break;
@@ -2074,7 +2150,7 @@ document.addEventListener("click", async (e) => {
           body: { tags },
         });
         if (isCurrentWorkDrawer(workno, requestId)) {
-          await openWorkDrawer(workno, { edit: isDrawerEditorOpen(), preserveInput: true });
+          await reopenWorkDrawer({ edit: isDrawerEditorOpen(), preserveInput: true });
         }
         await refreshWorks();
         break;
@@ -2083,7 +2159,7 @@ document.addEventListener("click", async (e) => {
         if (state.detail) {
           const editor = document.getElementById("drawer-metadata-editor");
           if (editor.inert) {
-            await openWorkDrawer(state.detail.workno, { edit: true, preserveInput: true });
+            await reopenWorkDrawer({ edit: true, preserveInput: true });
           } else {
             editor.inert = true;
             editor.setAttribute("aria-hidden", "true");
@@ -2113,7 +2189,7 @@ document.addEventListener("click", async (e) => {
             tags: splitCSV("meta-tags"),
           },
         });
-        if (isCurrentWorkDrawer(workno, requestId)) await openWorkDrawer(workno);
+        if (isCurrentWorkDrawer(workno, requestId)) await reopenWorkDrawer();
         await refreshWorks();
         break;
       }
@@ -2123,14 +2199,13 @@ document.addEventListener("click", async (e) => {
         const { workno } = state.detail;
         const requestId = drawerRequestId;
         const syncingTracks = act === "sync-work-tracks";
-        const source = syncingTracks && state.tab === "works"
-          ? new URLSearchParams(state.browseQuery).get("source")
-          : null;
+        const source = state.detail.live_source ||
+          (syncingTracks && state.tab === "works" ? new URLSearchParams(state.browseQuery).get("source") : null);
         const sourceQuery = source === "asmr18" || source === "asmrone" ? `?source=${source}` : "";
         const operation = syncingTracks ? `sync-tracks${sourceQuery}` : "scrape";
         const result = await api(`/api/works/${encodeURIComponent(workno)}/${operation}`, { method: "POST" });
         if (syncingTracks && result?.sync_message) notify(result.sync_message);
-        if (isCurrentWorkDrawer(workno, requestId)) await openWorkDrawer(workno);
+        if (isCurrentWorkDrawer(workno, requestId)) await reopenWorkDrawer();
         await refreshWorks();
         break;
       }

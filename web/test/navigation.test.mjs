@@ -13,7 +13,7 @@ const navigationScript = new Script(`${librarySource}\n${source}
   render = recordRender;
   notify = onNotification;
   ({ state, syncSidebarPresentation, captureDrawerInputs, restoreDrawerInputs,
-    renderFavoritesTab, renderPlayerHTML, setLibraryUser });
+    renderFavoritesTab, renderPlayerHTML, setLibraryUser, syncPage, connectTaskSSE });
 `, { filename: "web/src/app.js" });
 
 function loadNavigation({
@@ -29,6 +29,7 @@ function loadNavigation({
   const fragmentRequests = [];
   const gets = [];
   const posts = [];
+  const taskStreams = [];
   let renderCount = 0;
   const drawerTarget = {
     id: "drawer-region",
@@ -37,6 +38,12 @@ function loadNavigation({
   };
   const navigation = navigationScript.runInNewContext({
     Audio: EventTarget,
+    EventSource: class {
+      constructor(url) {
+        this.url = url;
+        taskStreams.push(this);
+      }
+    },
     FormData,
     URL,
     URLSearchParams,
@@ -99,7 +106,22 @@ function loadNavigation({
     gets,
     posts,
     get renderCount() { return renderCount; },
+    emitTask(snapshot) {
+      const stream = taskStreams.at(-1);
+      assert.equal(stream.url, "/api/tasks/events");
+      stream.onmessage({ data: JSON.stringify(snapshot) });
+    },
     clickOn,
+    catalogParameters(control, parameters) {
+      documentListeners.get("htmx:configRequest")({
+        detail: {
+          elt: { id: "catalog-filters" },
+          triggeringEvent: { target: { name: control } },
+          parameters,
+        },
+      });
+      return parameters;
+    },
     click(action, fields = {}) {
       const target = clickTarget("[data-action]");
       target.dataset = { action, ...fields };
@@ -107,6 +129,65 @@ function loadNavigation({
     },
   };
 }
+
+test("online catalog requests retain compatible filters when changing scope", () => {
+  const navigation = loadNavigation();
+  assert.deepEqual(navigation.catalogParameters("source", {
+    source: "asmr18", age: "all", q: "wind", category: "girls",
+    circle: "Previous Circle", va: "Previous VA", tag: "Previous Tag",
+    facet_label: "1", storage_id: "2", subtitle_only: "1",
+  }), { source: "asmr18", age: "all", q: "wind" });
+  assert.deepEqual(navigation.catalogParameters("va", {
+    source: "asmr18", age: "all", category: "girls",
+    q: "wind", circle: "previous", va: "selected", tag: "subtle", facet_label: "1",
+  }), { source: "asmr18", age: "all", category: "girls", q: "wind", circle: "previous", va: "selected", tag: "subtle" });
+  assert.deepEqual(navigation.catalogParameters("va", {
+    source: "asmrone", age: "all", q: "wind", circle: "Retained", va: "Selected", facet_label: "1",
+  }), { source: "asmrone", age: "all", q: "wind", circle: "Retained", va: "Selected" });
+});
+
+test("an ASMR18 drawer facet adds or removes only its own condition", async () => {
+  const baseQuery = "?source=asmr18&age=all&category=girls&q=wind&circle=existing&va=selected&page=3";
+  const tag = clickTarget("[data-action]", ".drawer");
+  tag.dataset = { action: "filter-tag", val: "日语" };
+
+  const addFacet = loadNavigation({ search: baseQuery });
+  addFacet.state.detail = { live_source: "asmr18", live_category: "girls" };
+  await addFacet.clickOn(tag);
+  assert.deepEqual(Object.fromEntries(addFacet.fragmentRequests[0].url.searchParams), {
+    source: "asmr18", age: "all", category: "girls", q: "wind", circle: "existing",
+    va: "selected", tag: "日语", facet_label: "1",
+  });
+
+  const removeFacet = loadNavigation({
+    search: baseQuery + "&tag=source-slug",
+    elements: new Map([["filter-tag", { selectedOptions: [{ value: "source-slug", textContent: "日语" }] }]]),
+  });
+  removeFacet.state.detail = { live_source: "asmr18", live_category: "girls" };
+  await removeFacet.clickOn(tag);
+  assert.deepEqual(Object.fromEntries(removeFacet.fragmentRequests[0].url.searchParams), {
+    source: "asmr18", age: "all", category: "girls", q: "wind", circle: "existing", va: "selected",
+  });
+});
+
+test("a drawer facet uses the opened work's online source and label", async () => {
+  const navigation = loadNavigation({ search: "?source=asmrone&age=all&circle=Earlier&subtitle_only=1&page=3" });
+  const tag = clickTarget("[data-action]", ".drawer");
+  tag.dataset = { action: "filter-tag", val: "日语" };
+  navigation.state.detail = { live_source: "asmr18", live_category: "girls" };
+  await navigation.clickOn(tag);
+  const [request] = navigation.fragmentRequests;
+  assert.deepEqual(Object.fromEntries(request.url.searchParams), {
+    source: "asmr18", age: "all", category: "girls", tag: "日语", facet_label: "1",
+  });
+
+  navigation.state.detail = { live_source: "asmrone" };
+  await navigation.clickOn(tag);
+  const asmrOneRequest = navigation.fragmentRequests.at(-1);
+  assert.deepEqual(Object.fromEntries(asmrOneRequest.url.searchParams), {
+    source: "asmrone", age: "all", circle: "Earlier", subtitle_only: "1", tag: "日语", facet_label: "1",
+  });
+});
 
 function clickTarget(...matchingSelectors) {
   return {
@@ -369,6 +450,74 @@ test("one-click incremental sync reports an already running task", async () => {
   await navigation.click("sync-sources-incremental");
 
   assert.deepEqual(messages, ["已有后台任务正在运行。"]);
+});
+
+test("opening or switching online catalogs does not start a library sync", () => {
+  const elements = new Map([[".main-pane", { dataset: {} }]]);
+  const navigation = loadNavigation({ elements });
+  for (const source of ["asmrone", "asmr18"]) {
+    elements.set("[data-page-tab]", {
+      dataset: { pageTab: "works", browseQuery: `?source=${source}` },
+    });
+    navigation.syncPage();
+  }
+  assert.deepEqual(navigation.posts, []);
+});
+
+test("an online work is loaded from its selected source on open and read from cache after editing", async () => {
+  const work = {
+    workno: "RJ000001",
+    title: "Online work",
+    live_source: "asmr18",
+    live_category: "allages",
+    tracks: [{ id: 1 }],
+  };
+  const path = `/ui/works/${work.workno}`;
+  const navigation = loadNavigation({
+    drawers: new Map([[path, work]]),
+    elements: new Map([["user-tags-input", { value: "new tag" }]]),
+  });
+
+  await navigation.click("open-work", {
+    workno: work.workno,
+    liveSource: work.live_source,
+    liveCategory: work.live_category,
+  });
+  await navigation.click("save-user-tags");
+
+  assert.deepEqual(navigation.fragmentRequests.filter(({ target }) => target === "#drawer-region")
+    .map(({ method, path }) => ({ method, path })), [
+    { method: "POST", path: `${path}?live_source=asmr18&live_category=allages` },
+    { method: "GET", path: `${path}?live_source=asmr18&live_category=allages` },
+  ]);
+  assert.equal(navigation.state.detail.tracks[0].id, 1);
+});
+
+test("favoriting an unopened online work preserves its source and cover", async () => {
+  const work = {
+    workno: "RJ000001",
+    title: "Online work",
+    live_source: "asmr18",
+    live_category: "allages",
+    cover_url: "https://img.dlsite.jp/example.jpg",
+  };
+  const navigation = loadNavigation();
+  await navigation.click("toggle-favorite", { workno: work.workno, work: JSON.stringify(work) });
+  const saved = navigation.renderFavoritesTab();
+  assert.match(saved, /data-live-source="asmr18" data-live-category="allages"/);
+  assert.match(saved, /https:\/\/img\.dlsite\.jp\/example\.jpg/);
+  assert.deepEqual(navigation.posts, []);
+});
+
+test("a completed sync refreshes the active catalog using the same filters", async () => {
+  const search = "?source=asmr18&age=all&sort_by=created_at";
+  const navigation = loadNavigation({ search, onNotification() {} });
+  navigation.connectTaskSSE();
+  navigation.emitTask({ running: true, phase: "syncing_sources", started_at: 1 });
+  navigation.emitTask({ running: false, phase: "done", started_at: 1 });
+
+  assert.deepEqual(navigation.fragmentRequests.map(({ path }) => path), ["/" + search]);
+  assert.equal(navigation.posts.length, 0);
 });
 
 test("a late tag save cannot replace a newly opened drawer", async () => {
