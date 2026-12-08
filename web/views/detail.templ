@@ -45,7 +45,12 @@ templ WorkDrawer(detail *db.WorkDetail, payload string, editing bool, localAttac
 	<aside class="drawer" data-workno={ detail.Workno } data-detail={ payload } aria-label="作品详情">
 		<div class="drawer-toolbar">
 			<span class="mono">
-				{ detail.Workno }
+				if detail.Workno != "" {
+					<button type="button" class="copy-workno mono" data-action="copy-text" data-copy-text={ detail.Workno } aria-label={ "复制作品编号 " + detail.Workno } title="复制作品编号">
+						{ detail.Workno }
+						@Icon("copy")
+					</button>
+				}
 				@AgeBadge(detail.AgeCategory)
 				if detail.HasSubtitle {
 					<span class="badge badge-sfw">含字幕</span>
@@ -301,6 +306,9 @@ templ drawerTrack(name string, track *db.Track, parentRel string) {
 				}
 				{ FormatDuration(trackDuration(track)) }
 			</span>
+			<button type="button" class="icon-button track-copy-button" data-action="copy-text" data-copy-text={ name } aria-label={ "复制音轨名称 " + name } title="复制音轨名称">
+				@Icon("copy")
+			</button>
 			<button type="button" class="icon-button track-add-button" data-action="playlist-add-track" data-track-id={ fmt.Sprint(track.ID) } aria-label="加入播放列表" title="加入播放列表">
 				@Icon("plus")
 			</button>

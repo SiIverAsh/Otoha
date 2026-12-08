@@ -571,6 +571,12 @@ function startApp() {
   syncPage();
   connectTaskSSE();
 
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (timezone && !document.cookie.split("; ").includes(`otoha_timezone=${timezone}`)) {
+    document.cookie = `otoha_timezone=${timezone}; Path=/; SameSite=Lax`;
+    if (state.tab === "history") refreshPage().catch(reportRequestError);
+  }
+
   // Older versions stored the view preference only in localStorage.
   if (!document.cookie.split("; ").some((cookie) => cookie.startsWith("otoha_view="))) {
     const view = readPreference("view", "grid");
@@ -1205,6 +1211,32 @@ function renderPlayerButton(action, glyph, label, attrs = "", className = "") {
   return `<button type="button" class="icon-button ${className}" data-action="${action}" aria-label="${label}" title="${label}" ${attrs}>${icon(glyph)}</button>`;
 }
 
+function playerTrackName(track) {
+  return track.title || track.rel_path?.split(/[\\/]/).pop() || "";
+}
+
+function renderTrackCopyButton(track, control) {
+  const name = track && playerTrackName(track);
+  return name
+    ? renderPlayerButton("copy-text", "copy", `复制音轨名称 ${esc(name)}`,
+      `data-copy-text="${esc(name)}" data-copy-control="${control}"`)
+    : "";
+}
+
+async function copyDisplayedText(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      window.prompt("浏览器未允许自动复制，请手动复制以下内容。", text);
+      return;
+    }
+    notify("已复制", { tone: "success" });
+    return;
+  }
+  window.prompt("当前浏览器无法自动复制，请手动复制以下内容。", text);
+}
+
 function renderQueueDrawer() {
   const p = state.player;
   const chapters = p.track?.chapters || [];
@@ -1219,14 +1251,17 @@ function renderQueueDrawer() {
       </header>
       <div class="queue-items">
         ${p.queue.length ? p.queue.map((track, index) => `
-          <button type="button" class="queue-track ${index === p.queueIndex ? "active" : ""}" data-action="player-queue-track" data-index="${index}" ${index === p.queueIndex ? 'aria-current="true"' : ""}>
-            <span class="queue-track-index">${index === p.queueIndex && p.playing ? icon("play") : index + 1}</span>
-            <span class="queue-track-meta">
-              <strong>${esc(track.title || track.rel_path)}</strong>
-              <span>${esc(track.workTitle)}</span>
-            </span>
-            <span class="queue-duration">${fmtSec(track.duration)}</span>
-          </button>
+          <div class="queue-track-row">
+            <button type="button" class="queue-track ${index === p.queueIndex ? "active" : ""}" data-action="player-queue-track" data-index="${index}" ${index === p.queueIndex ? 'aria-current="true"' : ""}>
+              <span class="queue-track-index">${index === p.queueIndex && p.playing ? icon("play") : index + 1}</span>
+              <span class="queue-track-meta">
+                <strong>${esc(playerTrackName(track))}</strong>
+                <span>${esc(track.workTitle)}</span>
+              </span>
+              <span class="queue-duration">${fmtSec(track.duration)}</span>
+            </button>
+            ${renderTrackCopyButton(track, `queue-${index}`)}
+          </div>
         `).join("") : '<p class="queue-empty">队列为空</p>'}
       </div>
       <div class="queue-preferences">
@@ -1339,7 +1374,7 @@ function togglePlayerCollapse() {
 function renderPlayerHTML() {
   const p = state.player;
   const collapsed = state.playerCollapsed;
-  const title = p.track?.title || p.track?.rel_path || "尚未播放";
+  const title = p.track ? playerTrackName(p.track) : "尚未播放";
   const dockTitle = p.track ? p.workTitle || p.workno || title : title;
   const cover = p.workno
     ? `<img src="/api/cover/${encodeURIComponent(p.workno)}" alt="" />`
@@ -1365,6 +1400,7 @@ function renderPlayerHTML() {
               ${credit ? `<span class="player-work-sub" title="${esc(credit)}">${esc(credit)}</span>` : ""}
             </span>
           </button>
+          ${renderTrackCopyButton(p.track, "bar")}
           ${renderPlayerButton("toggle-favorite", "heart", favorite ? "移出收藏" : "收藏作品",
             `data-workno="${esc(p.workno)}" aria-pressed="${favorite}" ${p.workno ? "" : "disabled"}`)}
         </div>
@@ -1411,6 +1447,7 @@ function renderPlayerHTML() {
             ${p.track && title !== dockTitle ? `<span class="player-dock-track" title="${esc(title)}">${esc(title)}</span>` : ""}
           </span>
         </button>
+        ${renderTrackCopyButton(p.track, "dock")}
         ${renderPlayerButton("player-toggle", p.playing ? "pause" : "play", p.playing ? "暂停" : "播放",
           `id="player-dock-toggle" ${p.track ? "" : "disabled"}`, "player-dock-toggle")}
         ${renderPlayerButton("toggle-player-collapse", "chevron-up", "展开播放栏",
@@ -1978,6 +2015,9 @@ document.addEventListener("click", async (e) => {
       return;
     }
     switch (act) {
+      case "copy-text":
+        await copyDisplayedText(target.dataset.copyText);
+        break;
       case "toggle-sidebar":
         state.sidebarCollapsed = !state.sidebarCollapsed;
         savePreference("sidebar", state.sidebarCollapsed ? "collapsed" : "expanded");

@@ -350,6 +350,7 @@ func Parse(raw, html string) (*Work, error) {
 	})
 	result := &Work{Metadata: m}
 	seen := map[string]bool{}
+	hasTabChapterLinks := false
 	// Each file tab contains its own player and chapter offsets.
 	containers := doc.Find(".tab_content")
 	if containers.Length() == 0 {
@@ -365,28 +366,18 @@ func Parse(raw, html string) (*Work, error) {
 				urls = append(urls, v)
 			}
 		}
+		if len(urls) == 0 {
+			return
+		}
 		var chapters []Chapter
-		s.Find("#chapter a[data-value]").Each(func(_ int, a *goquery.Selection) {
-			v, _ := a.Attr("data-value")
-			start, e := strconv.ParseFloat(v, 64)
-			if e != nil || start < 0 || math.IsNaN(start) || math.IsInf(start, 0) {
-				return
+		if s.Is(".tab_content") {
+			content := chapterContent(s)
+			chapters = linkedChapters(content)
+			if len(chapters) > 0 {
+				hasTabChapterLinks = true
+			} else if len(urls) == 1 {
+				chapters = descriptionChapters(content)
 			}
-			title := a.Clone()
-			title.Find("span").Remove()
-			chapters = append(chapters, Chapter{Title: strings.TrimSpace(title.Text()), Start: start})
-		})
-		// Some pages place chapters immediately outside the sole file tab.
-		if containers.Length() == 1 && len(chapters) == 0 {
-			doc.Find("#chapter a[data-value]").Each(func(_ int, a *goquery.Selection) {
-				v, _ := a.Attr("data-value")
-				start, e := strconv.ParseFloat(v, 64)
-				if e == nil && start >= 0 && !math.IsInf(start, 0) {
-					title := a.Clone()
-					title.Find("span").Remove()
-					chapters = append(chapters, Chapter{Title: strings.TrimSpace(title.Text()), Start: start})
-				}
-			})
 		}
 		key, _ := s.Attr("id")
 		if key == "" {
@@ -402,6 +393,16 @@ func Parse(raw, html string) (*Work, error) {
 	})
 	if len(result.Tracks) == 0 {
 		return nil, fmt.Errorf("ASMR18 no supported HLS source for %s", wno)
+	}
+	// Page-level cues belong to a stream only if there is one playable version.
+	if len(result.Tracks) == 1 && !hasTabChapterLinks {
+		content := chapterContent(doc.Selection)
+		track := &result.Tracks[0]
+		if linked := linkedChapters(content); len(linked) > 0 {
+			track.Chapters = linked
+		} else if len(track.Chapters) == 0 {
+			track.Chapters = descriptionChapters(content)
+		}
 	}
 	return result, nil
 }

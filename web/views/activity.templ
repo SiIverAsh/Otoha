@@ -1,0 +1,105 @@
+package views
+
+import (
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/SiIverAsh/otoha/internal/history"
+)
+
+func activityLevel(seconds float64) string {
+	switch {
+	case seconds >= 2 * 60 * 60:
+		return "4"
+	case seconds >= 60 * 60:
+		return "3"
+	case seconds >= 15 * 60:
+		return "2"
+	case seconds > 0:
+		return "1"
+	default:
+		return "0"
+	}
+}
+
+func activityDuration(seconds float64) string {
+	switch {
+	case seconds == 0:
+		return "0 秒"
+	case seconds < 1:
+		return "不足 1 秒"
+	default:
+		return FormatDuration(seconds)
+	}
+}
+
+func activityDayURL(query CatalogQuery, date string) string {
+	values := query.Values()
+	values.Set("day", date)
+	return "/history?" + values.Encode()
+}
+
+templ listeningActivity(query CatalogQuery, activity history.Activity) {
+	<section class="listening-activity" aria-labelledby="activity-heading">
+		<h2 id="activity-heading">收听活动</h2>
+		<p>最近 20 周 · { strconv.Itoa(len(activity.DailySeconds)) } 个收听日 · 实听 { activityDuration(activity.TotalSeconds) }</p>
+		<div class="activity-calendar" aria-label="最近 20 周的每日收听时长">
+			<div class="activity-week activity-weekdays" aria-hidden="true">
+				<span></span><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span>日</span>
+			</div>
+			for monday := activity.FirstDay; !monday.After(activity.Today); monday = monday.AddDate(0, 0, 7) {
+				<div class="activity-week">
+					<span class="activity-month">
+						if monday.Equal(activity.FirstDay) || monday.Day() <= 7 {
+							{ fmt.Sprintf("%d月", monday.Month()) }
+						}
+					</span>
+					for offset := range 7 {
+						{{ day := monday.AddDate(0, 0, offset) }}
+						if !day.After(activity.Today) {
+							{{ date := day.Format(time.DateOnly) }}
+							{{ seconds := activity.DailySeconds[date] }}
+							{{ label := date + " · 收听 " + activityDuration(seconds) }}
+							if seconds > 0 {
+								<a
+									class="activity-cell"
+									data-level={ activityLevel(seconds) }
+									{ CatalogLinkAttributes(activityDayURL(query, date))... }
+									title={ label }
+									aria-label={ label }
+									if activity.SelectedDay == date {
+										aria-current="date"
+									}
+								></a>
+							} else {
+								<span class="activity-cell" title={ label }></span>
+							}
+						}
+					}
+				</div>
+			}
+		</div>
+		<ul class="activity-legend" aria-label="每日收听时长图例">
+			for level, label := range []string{"无记录", "不足 15 分钟", "15 分钟起", "1 小时起", "2 小时起"} {
+				<li><span class="activity-cell" data-level={ strconv.Itoa(level) } aria-hidden="true"></span>{ label }</li>
+			}
+		</ul>
+		<p class="activity-note">跨日会话按最后收听日汇总（{ activity.Today.Format("MST") }）。</p>
+		if activity.SelectedDay != "" {
+			<h3>{ activity.SelectedDay } · { activityDuration(activity.DailySeconds[activity.SelectedDay]) }</h3>
+			if len(activity.Works) == 0 {
+				<p>当日暂无收听记录</p>
+			} else {
+				<ul class="activity-day-list">
+					for _, work := range activity.Works {
+						<li>
+							<button type="button" data-action="open-work" data-workno={ work.Workno }>{ work.Title }</button>
+							<span class="mono">{ activityDuration(work.Seconds) }</span>
+						</li>
+					}
+				</ul>
+			}
+		}
+	</section>
+}

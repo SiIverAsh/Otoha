@@ -272,12 +272,16 @@ type CatalogData struct {
 	SearchDegraded    bool
 	SearchWarning     string
 	OnlineHasNext     bool
+	OnlinePageCount   int
 	OnlineError       bool
 	FacetsUnavailable bool
 }
 
 func (data CatalogData) totalPages() int {
-	return max(1, (data.Total+data.Query.Options.PageSize-1)/data.Query.Options.PageSize)
+	if data.Query.Online() {
+		return data.OnlinePageCount
+	}
+	return 1 + (max(1, data.Total)-1)/data.Query.Options.PageSize
 }
 
 // CoverURL returns a same-origin URL for the specified work's cover.

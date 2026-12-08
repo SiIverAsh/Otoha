@@ -1,7 +1,6 @@
 package views
 
 import (
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -35,8 +34,11 @@ type SettingsTask struct {
 	PreviewJSON           string
 }
 
-func historyDeleteURL(path, ageMode string, days int) string {
-	query := url.Values{"age": {ageMode}}
+func historyDeleteURL(path string, catalog CatalogQuery, day string, days int) string {
+	query := catalog.Values()
+	if day != "" {
+		query.Set("day", day)
+	}
 	if days > 0 {
 		query.Set("days", strconv.Itoa(days))
 	}

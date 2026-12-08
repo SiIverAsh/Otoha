@@ -368,9 +368,9 @@ templ catalogTable(data CatalogData) {
 
 templ catalogPagination(data CatalogData) {
 	{{ page, totalPages := data.Query.Options.Page, data.totalPages() }}
-	{{ previous, next := min(page-1, totalPages), page < totalPages }}
-	if data.Query.Online() {
-		{{ previous, next = page-1, data.OnlineHasNext }}
+	{{ previous := page - 1 }}
+	if totalPages > 0 {
+		{{ previous = min(previous, totalPages) }}
 	}
 	<nav class="pagination" aria-label="作品页码">
 		if page > 1 {
@@ -381,12 +381,32 @@ templ catalogPagination(data CatalogData) {
 		} else {
 			<button type="button" disabled>@Icon("chevron-left") 上一页</button>
 		}
-		if data.Query.Online() {
-			<span>第 { strconv.Itoa(page) } 页</span>
-		} else {
-			<span>第 { strconv.Itoa(page) } / { strconv.Itoa(totalPages) } 页</span>
-		}
-		if next {
+		<form method="get" action="/" hx-get="/" hx-target="#page-content" hx-swap="innerHTML" hx-push-url="true">
+			@CatalogHiddenFields(data.Query, "page")
+			<label>
+				第
+				<input
+					type="number"
+					name="page"
+					aria-label="跳转页码"
+					inputmode="numeric"
+					min="1"
+					required
+					value={ strconv.Itoa(page) }
+					if totalPages > 0 {
+						max={ strconv.Itoa(totalPages) }
+					} else if !data.OnlineHasNext && !data.OnlineError {
+						max={ strconv.Itoa(page) }
+					}
+				/>
+				if totalPages > 0 {
+					/ { strconv.Itoa(totalPages) }
+				}
+				页
+			</label>
+			<button type="submit">跳转</button>
+		</form>
+		if page < totalPages || data.OnlineHasNext {
 			<a { CatalogLinkAttributes(data.Query.pageURL(page+1))... } class="button-link">
 				下一页
 				@Icon("chevron-right")

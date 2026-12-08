@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // Browser time zones also work on hosts without a zoneinfo database.
 
 	"github.com/a-h/templ"
 
@@ -100,7 +101,17 @@ func (a *API) webHistory(r *http.Request) (templ.Component, error) {
 		}
 		rows = append(rows, views.HistoryRow{Entry: entry, ResumeJSON: string(resumeJSON)})
 	}
-	return views.History(ageMode, rows), nil
+	zone := time.Local
+	if cookie, err := r.Cookie("otoha_timezone"); err == nil {
+		if location, err := time.LoadLocation(cookie.Value); err == nil {
+			zone = location
+		}
+	}
+	activity, err := a.History.ListeningActivity(r.Context(), user.ID, ageMode, time.Now().In(zone), r.URL.Query().Get("day"))
+	if err != nil {
+		return nil, fmt.Errorf("read listening activity: %w", err)
+	}
+	return views.History(a.CatalogQuery(r), rows, activity), nil
 }
 
 // DeleteWebHistory deletes the requested history and renders the refreshed list.

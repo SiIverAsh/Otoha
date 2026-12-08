@@ -57,7 +57,7 @@ func (a *API) loadOnlineCatalogPage(ctx context.Context, cfg config.Config, data
 	if query.Options.Source == db.ASMR18Source {
 		data.Works, data.OnlineHasNext, err = browseASMR18(ctx, cfg, query)
 	} else {
-		data.Works, data.OnlineHasNext, err = browseASMRone(ctx, cfg, query)
+		data.Works, data.OnlinePageCount, err = browseASMRone(ctx, cfg, query)
 	}
 	if err != nil {
 		slog.WarnContext(ctx, "could not load online catalog page", "source", query.Options.Source, "page", query.Options.Page)
@@ -119,14 +119,14 @@ func asmrOneCatalogSearch(query views.CatalogQuery) (string, error) {
 	return strings.Join(terms, " "), nil
 }
 
-func browseASMRone(ctx context.Context, cfg config.Config, query views.CatalogQuery) ([]db.Work, bool, error) {
+func browseASMRone(ctx context.Context, cfg config.Config, query views.CatalogQuery) ([]db.Work, int, error) {
 	client, err := newCatalogASMRone(cfg)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, err
 	}
 	search, err := asmrOneCatalogSearch(query)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, err
 	}
 	opts := query.Options
 	order := "release"
@@ -150,13 +150,13 @@ func browseASMRone(ctx context.Context, cfg config.Config, query views.CatalogQu
 		entries, pagination, err = client.FetchWorksPage(ctx, opts.Page, opts.PageSize, order, direction, opts.SubtitleOnly)
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, 0, err
 	}
 	pageSize := pagination.PageSize
 	if pageSize <= 0 {
 		pageSize = opts.PageSize
 	}
-	hasNext := pagination.TotalCount > 0 && opts.Page <= (pagination.TotalCount-1)/pageSize
+	pageCount := 1 + (max(1, pagination.TotalCount)-1)/pageSize
 	works := make([]db.Work, 0, len(entries))
 	seen := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
@@ -167,7 +167,7 @@ func browseASMRone(ctx context.Context, cfg config.Config, query views.CatalogQu
 		seen[entry.Workno] = struct{}{}
 		works = append(works, catalogWork(*entry))
 	}
-	return works, hasNext, nil
+	return works, pageCount, nil
 }
 
 func browseASMR18(ctx context.Context, cfg config.Config, query views.CatalogQuery) ([]db.Work, bool, error) {

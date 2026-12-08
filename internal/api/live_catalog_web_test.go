@@ -316,6 +316,9 @@ func TestOnlineASMRoneBrowsesOnlyRequestedPage(t *testing.T) {
 		t.Fatal("upstream failure should leave the source navigation and retry visible")
 	}
 	clampedPage := fetchPage("/?source=asmrone&page=2&page_size=150")
+	if got := clampedPage.Find(".pagination input[name=page]").AttrOr("max", ""); got != "3" {
+		t.Fatalf("jump bound for 250 works at 100 per page = %q, want 3", got)
+	}
 	if next := clampedPage.Find(".pagination a").Last().AttrOr("href", ""); !strings.Contains(next, "page=3&page_size=100") {
 		t.Fatalf("next page with missing upstream page size = %s", next)
 	}

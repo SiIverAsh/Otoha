@@ -11,6 +11,36 @@ import (
 	"github.com/SiIverAsh/otoha/internal/dlsite"
 )
 
+func TestDrawerCopyButtonsExposeWorkNumberAndFullTrackName(t *testing.T) {
+	const workno = "RJ01234567"
+	const name = "Track \"1\" <雨> & 海"
+	track := &db.Track{ID: 13, RelPath: "voice/01.mp3"}
+	detail := &db.WorkDetail{
+		Work: db.Work{Workno: workno},
+		Tree: []*db.TrackTreeNode{{Name: name, Type: "audio", Track: track}},
+	}
+
+	var output bytes.Buffer
+	if err := WorkDrawer(detail, "", false, nil).Render(t.Context(), &output); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := goquery.NewDocumentFromReader(&output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copySelector := `button[type="button"][data-action="copy-text"]`
+	if got := doc.Find(".drawer-toolbar").Find(copySelector).AttrOr("data-copy-text", ""); got != workno {
+		t.Errorf("copyable number = %q, want %q", got, workno)
+	}
+	trackRow := doc.Find(".tree-track-row")
+	if got := trackRow.ChildrenFiltered(copySelector).AttrOr("data-copy-text", ""); got != name {
+		t.Errorf("copyable track = %q, want %q", got, name)
+	}
+	if trackRow.ChildrenFiltered(`button[data-action="play-track"]`).Length() != 1 {
+		t.Error("missing independent playback control")
+	}
+}
+
 func TestDLsiteURLResolvesProductOrSearch(t *testing.T) {
 	for _, testCase := range []struct {
 		name string

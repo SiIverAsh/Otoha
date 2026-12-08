@@ -14,10 +14,12 @@ const playerScript = new Script(`${source}
   const renders = { full: 0, player: 0 };
   render = () => { renders.full++; };
   renderPlayerOnly = () => { renders.player++; };
+  const notices = [];
+  notify = (message, options) => notices.push({ message, ...options });
   openWorkDrawer = async (workno) => loadWorkDetail(workno);
   ({ audio, player: state.player, playSavedQueue, playQueueIndex, resetPlayer,
     seekTrack, resumeTrack, resumeFromHistory, setSleepTimer, renderPlayerHTML,
-    togglePlayerCollapse, setQueueOpen, setSleepMenuOpen, closePlayerOverlay, renders });
+    togglePlayerCollapse, setQueueOpen, setSleepMenuOpen, closePlayerOverlay, renders, notices });
 `, { filename: "web/src/app.js" });
 
 const firstTrack = {
@@ -88,7 +90,7 @@ function fakeResponse(body) {
   return { ok: true, json: async () => body };
 }
 
-function createPlayer(workDetail, { elements = new Map(), preferences = new Map() } = {}) {
+function createPlayer(workDetail, { elements = new Map(), preferences = new Map(), clipboard, prompt } = {}) {
   const heartbeats = [];
   const subtitle = { textContent: "", hidden: true };
   const pendingSubtitles = new Map();
@@ -119,7 +121,8 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
     Audio: FakeAudio,
     FormData,
     performance: { now: () => 1000 },
-    window: { Hls: FakeHls, matchMedia: () => new EventTarget(), addEventListener() {} },
+    window: { Hls: FakeHls, matchMedia: () => new EventTarget(), addEventListener() {}, prompt },
+    navigator: { clipboard },
     handleLibraryAction: () => false,
     isFavorite: () => false,
     localStorage: {
@@ -162,9 +165,9 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
     heartbeats,
     subtitle,
     hls,
-    clickAction(action) {
+    clickAction(action, dataset = {}) {
       return clickListener({ target: {
-        dataset: { action },
+        dataset: { action, ...dataset },
         closest(selector) { return selector === "[data-action]" ? this : null; },
       } });
     },
@@ -184,6 +187,32 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
     },
   };
 }
+
+test("copy controls preserve full names in the player, mini player and queue", async () => {
+  const copied = [];
+  const app = createPlayer(undefined, { clipboard: { writeText: async (text) => copied.push(text) } });
+  const title = 'Track "1" <雨> & 海';
+  await app.playSavedQueue([{ ...firstTrack, title }], 0);
+  const html = app.renderPlayerHTML();
+  assert.equal(html.match(/data-copy-text="Track &quot;1&quot; &lt;雨&gt; &amp; 海"/g)?.length, 3);
+  await app.clickAction("copy-text", { copyText: title });
+  assert.deepEqual(copied, [title]);
+  assert.equal(app.notices.at(-1)?.tone, "success");
+  assert.equal(app.audio.paused, false);
+
+  await app.playSavedQueue([{ ...secondTrack, title: "", rel_path: "voice/track02.mp3" }], 0);
+  assert.match(app.renderPlayerHTML(), /data-copy-text="track02.mp3"/);
+});
+
+test("unavailable and denied clipboard access offer the exact text for manual copying", async () => {
+  for (const clipboard of [undefined, { async writeText() { throw new Error("permission denied"); } }]) {
+    const manual = [];
+    const app = createPlayer(undefined, { clipboard, prompt: (_, value) => manual.push(value) });
+    await app.clickAction("copy-text", { copyText: "RJ01234567" });
+    assert.deepEqual(manual, ["RJ01234567"]);
+    assert.equal(app.notices.length, 0);
+  }
+});
 
 test("switching between works saves the previous track's history", async () => {
   const app = createPlayer();

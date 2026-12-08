@@ -3,6 +3,7 @@ package views
 import (
 	"github.com/SiIverAsh/otoha/internal/config"
 	"github.com/SiIverAsh/otoha/internal/db"
+	"github.com/SiIverAsh/otoha/internal/history"
 	"strconv"
 )
 
@@ -63,21 +64,23 @@ templ Login(next, username, message string, reset bool) {
 }
 
 // History renders the signed-in user's listening sessions.
-templ History(ageMode string, rows []HistoryRow) {
+templ History(query CatalogQuery, rows []HistoryRow, activity history.Activity) {
+	{{ ageMode := query.Options.AgeMode }}
 	<div class="page-heading"><div><h1>最近播放</h1></div></div>
+	@listeningActivity(query, activity)
 	<div class="filter-strip">
 		<span style="color:var(--muted);">收听会话历史（30 分钟内自动聚合 · 当前分级过滤：{ ageMode }）</span>
 		<div style="margin-left:auto;display:flex;gap:6px;">
 			<button
 				type="button"
-				hx-delete={ historyDeleteURL("/ui/history", ageMode, 7) }
+				hx-delete={ historyDeleteURL("/ui/history", query, activity.SelectedDay, 7) }
 				hx-target="#page-content"
 				hx-swap="innerHTML"
 			>清除近 7 天</button>
 			<button
 				type="button"
 				class="danger"
-				hx-delete={ historyDeleteURL("/ui/history", ageMode, 0) }
+				hx-delete={ historyDeleteURL("/ui/history", query, activity.SelectedDay, 0) }
 				hx-target="#page-content"
 				hx-swap="innerHTML"
 				hx-confirm="确认清空全部收听历史并执行 SQLite VACUUM？"
@@ -105,14 +108,14 @@ templ History(ageMode string, rows []HistoryRow) {
 					<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">暂无收听记录</td></tr>
 				}
 				for _, row := range rows {
-					@historyRow(ageMode, row)
+					@historyRow(query, activity.SelectedDay, row)
 				}
 			</tbody>
 		</table>
 	</div>
 }
 
-templ historyRow(ageMode string, row HistoryRow) {
+templ historyRow(query CatalogQuery, day string, row HistoryRow) {
 	<tr>
 		<td class="mono">{ row.Entry.Workno }</td>
 		<td>@AgeBadge(row.Entry.AgeCategory)</td>
@@ -141,7 +144,7 @@ templ historyRow(ageMode string, row HistoryRow) {
 				type="button"
 				class="danger"
 				aria-label={ "删除 " + row.Entry.WorkTitle + " 的收听记录" }
-				hx-delete={ historyDeleteURL("/ui/history/"+strconv.FormatInt(row.Entry.ID, 10), ageMode, 0) }
+				hx-delete={ historyDeleteURL("/ui/history/"+strconv.FormatInt(row.Entry.ID, 10), query, day, 0) }
 				hx-target="#page-content"
 				hx-swap="innerHTML"
 			>删除</button>

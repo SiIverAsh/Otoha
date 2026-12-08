@@ -193,3 +193,63 @@ func seedWebHistory(t *testing.T, api *API, id, userID int64, workno, title stri
 		t.Fatal(err)
 	}
 }
+
+func TestHistoryActivityIncludesAllVisibleSessionsOnTheirLocalEndDate(t *testing.T) {
+	api := managementTestAPI(t)
+	newYork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().In(newYork)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, newYork)
+	day := today.AddDate(0, 0, -1)
+	const visible = "RJ123456"
+	seedWebHistory(t, api, 1, 1, visible, "First work", dlsite.AgeGeneral)
+	seedWebHistory(t, api, 2, 1, "RJ123457", "Age restricted", dlsite.AgeR18)
+	seedWebHistory(t, api, 3, 2, "RJ123458", "Other account", dlsite.AgeGeneral)
+	// A session crossing midnight belongs to the local day of its last heartbeat.
+	_, err = api.Store.DB().ExecContext(t.Context(),
+		"UPDATE listen_history SET started_at = ?, last_at = ?, listened = 1800, position = 5000",
+		day.Add(-time.Minute).Unix(), day.Add(time.Minute).Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Push every selected-day session past the recent table's pagination limit.
+	for range webHistoryLimit {
+		if _, err := api.Store.DB().ExecContext(t.Context(),
+			"INSERT INTO listen_history (user_id, workno, started_at, last_at, listened) VALUES (1, ?, ?, ?, 1)",
+			visible, today.Unix(), today.Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := api.Store.DB().ExecContext(t.Context(),
+		"INSERT INTO listen_history (user_id, workno, started_at, last_at, listened) VALUES (1, ?, ?, ?, 1800)",
+		visible, today.Add(-time.Minute).Unix(), today.Add(-time.Minute).Unix()); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := WithUser(t.Context(), &db.User{ID: 1})
+	date := day.Format(time.DateOnly)
+	request := httptest.NewRequest(http.MethodGet, "/history?age=general&day="+date, nil).WithContext(ctx)
+	request.AddCookie(&http.Cookie{Name: "otoha_timezone", Value: newYork.String()})
+	page, err := api.ManagementPage(request, "history")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	if err := page.Render(ctx, recorder.Body); err != nil {
+		t.Fatal(err)
+	}
+	document, err := goquery.NewDocumentFromReader(recorder.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cell := document.Find(`a[aria-current="date"]`)
+	if cell.AttrOr("data-level", "") != "3" || !strings.Contains(cell.AttrOr("aria-label", ""), date) {
+		t.Fatalf("expected one hour of activity on %s, got %v", date, cell.Nodes)
+	}
+	works := document.Find(".activity-day-list li")
+	if works.Length() != 1 || !strings.Contains(works.Text(), "First work") || !strings.Contains(works.Text(), "1:00:00") {
+		t.Fatalf("unexpected daily breakdown: %q", works.Text())
+	}
+}
