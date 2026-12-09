@@ -7,6 +7,7 @@ import (
 	"github.com/SiIverAsh/otoha/internal/asmrone"
 	"github.com/SiIverAsh/otoha/internal/config"
 	"github.com/SiIverAsh/otoha/internal/dlsite"
+	"github.com/SiIverAsh/otoha/internal/stream"
 )
 
 // NewClient builds the DLsite client with the optional asmr.one Tier-4 fallback attached.
@@ -45,16 +46,24 @@ func NewClientWithTransport(cfg *config.Config, cache *dlsite.Cache, minInterval
 
 	if snap.AsmrOneEnabled {
 		fallbackInterval := time.Duration(snap.AsmrOneIntervalSec * float64(time.Second))
-		if transport != nil {
+		fallbackTransport := transport
+		if fallbackTransport != nil {
 			fallbackInterval = time.Nanosecond
+		} else {
+			var err error
+			fallbackTransport, err = stream.PooledTransport(snap.ScraperProxy)
+			if err != nil {
+				return nil, err
+			}
 		}
 		fb, err := asmrone.New(asmrone.Options{
-			BaseURLs:    snap.AsmrOneBaseURLs,
-			Locale:      snap.ScraperLocale,
-			UserAgent:   snap.ScraperUserAgent,
-			ProxyURL:    snap.ScraperProxy,
-			MinInterval: fallbackInterval,
-			Transport:   transport,
+			BaseURLs:     snap.AsmrOneBaseURLs,
+			Locale:       snap.ScraperLocale,
+			UserAgent:    snap.ScraperUserAgent,
+			ProxyURL:     snap.ScraperProxy,
+			MinInterval:  fallbackInterval,
+			StickyMirror: true,
+			Transport:    fallbackTransport,
 		})
 		if err != nil {
 			return nil, err

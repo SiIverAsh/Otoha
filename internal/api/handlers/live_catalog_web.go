@@ -14,10 +14,11 @@ import (
 	"github.com/SiIverAsh/otoha/internal/config"
 	"github.com/SiIverAsh/otoha/internal/db"
 	"github.com/SiIverAsh/otoha/internal/dlsite"
+	"github.com/SiIverAsh/otoha/internal/stream"
 	"github.com/SiIverAsh/otoha/web/views"
 )
 
-const onlineCatalogTimeout = 15 * time.Second
+const onlineCatalogTimeout = 20 * time.Second
 
 func asmr18CatalogCategory(age, requested string) string {
 	switch age {
@@ -60,7 +61,7 @@ func (a *API) loadOnlineCatalogPage(ctx context.Context, cfg config.Config, data
 		data.Works, data.OnlinePageCount, err = browseASMRone(ctx, cfg, query)
 	}
 	if err != nil {
-		slog.WarnContext(ctx, "could not load online catalog page", "source", query.Options.Source, "page", query.Options.Page)
+		slog.WarnContext(ctx, "could not load online catalog page", "source", query.Options.Source, "page", query.Options.Page, "error", err)
 		data.OnlineError = true
 		return nil
 	}
@@ -87,12 +88,18 @@ func (a *API) loadOnlineCatalogPage(ctx context.Context, cfg config.Config, data
 }
 
 func newCatalogASMRone(cfg config.Config) (*asmrone.Client, error) {
+	tr, err := stream.PooledTransport(cfg.ScraperProxy)
+	if err != nil {
+		return nil, err
+	}
 	return asmrone.New(asmrone.Options{
-		BaseURLs:    cfg.AsmrOneBaseURLs,
-		Locale:      cfg.ScraperLocale,
-		UserAgent:   cfg.ScraperUserAgent,
-		ProxyURL:    cfg.ScraperProxy,
-		MinInterval: time.Duration(cfg.AsmrOneIntervalSec * float64(time.Second)),
+		BaseURLs:     cfg.AsmrOneBaseURLs,
+		Locale:       cfg.ScraperLocale,
+		UserAgent:    cfg.ScraperUserAgent,
+		ProxyURL:     cfg.ScraperProxy,
+		MinInterval:  time.Duration(cfg.AsmrOneIntervalSec * float64(time.Second)),
+		StickyMirror: true,
+		Transport:    tr,
 	})
 }
 
@@ -170,8 +177,16 @@ func browseASMRone(ctx context.Context, cfg config.Config, query views.CatalogQu
 	return works, pageCount, nil
 }
 
+func newCatalogASMR18(cfg config.Config) (*asmr18.Client, error) {
+	tr, err := stream.PooledTransport(cfg.ScraperProxy)
+	if err != nil {
+		return nil, err
+	}
+	return asmr18.NewWithTransport(tr, asmr18.DefaultInterval), nil
+}
+
 func browseASMR18(ctx context.Context, cfg config.Config, query views.CatalogQuery) ([]db.Work, bool, error) {
-	client, err := asmr18.New(cfg.ScraperProxy, asmr18.DefaultInterval)
+	client, err := newCatalogASMR18(cfg)
 	if err != nil {
 		return nil, false, err
 	}

@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SiIverAsh/otoha/internal/asmr18"
 	"github.com/SiIverAsh/otoha/internal/config"
 	"github.com/SiIverAsh/otoha/internal/db"
 	"github.com/SiIverAsh/otoha/web/views"
@@ -16,7 +15,7 @@ import (
 const (
 	onlineFacetLifetime = 10 * time.Minute
 	onlineFacetRetry    = 15 * time.Second
-	onlineFacetTimeout  = 12 * time.Second
+	onlineFacetTimeout  = 20 * time.Second
 )
 
 type catalogFacets struct {
@@ -54,7 +53,7 @@ func (a *API) onlineCatalogFacets(ctx context.Context, cfg config.Config, source
 	if source == db.ASMR18Source {
 		cache, key = &a.asmr18Facets, cfg.ScraperProxy
 		newFetch = func() (fetchOnlineFacet, error) {
-			client, err := asmr18.New(cfg.ScraperProxy, asmr18.DefaultInterval)
+			client, err := newCatalogASMR18(cfg)
 			if err != nil {
 				return nil, err
 			}

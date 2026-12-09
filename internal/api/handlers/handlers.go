@@ -469,7 +469,13 @@ func (a *API) SyncWorkTracks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	refreshed, err := a.Store.GetWorkDetail(ctx, workno, user.ID)
+	var refreshed *db.WorkDetail
+	requestedSource := db.WorkSource(r.URL.Query().Get("source"))
+	if requestedSource == db.ASMR18Source || requestedSource == db.ASMRoneSource {
+		refreshed, err = a.Store.GetRemoteWorkDetail(ctx, workno, user.ID, source)
+	} else {
+		refreshed, err = a.Store.GetWorkDetail(ctx, workno, user.ID)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -817,7 +823,7 @@ func (a *API) GetSubtitle(w http.ResponseWriter, r *http.Request) {
 }
 
 func fetchRemoteBytes(r *http.Request, targetURL, proxyURL string) ([]byte, error) {
-	tr, err := dlsite.BuildHTTPTransport(proxyURL)
+	tr, err := stream.PooledTransport(proxyURL)
 	if err != nil {
 		return nil, err
 	}

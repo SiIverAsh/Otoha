@@ -62,6 +62,7 @@ const state = {
     showSubtitles: true,
     cues: [],
     activeSubtitle: "",
+    status: "",
     error: "",
     sleepMenuOpen: false,
     sleepDeadline: 0,
@@ -71,14 +72,31 @@ const state = {
 
 const SEEK_STEP_SECONDS = 5;
 const HLS_MAX_RECOVERIES = 2;
+const HLS_MANIFEST_RETRY_DELAY_MS = 500;
+const MEDIA_NETWORK_NO_SOURCE = 3;
 const SEGMENT_ROLLOVER_TOLERANCE_SECONDS = 1.5;
+const STALLED_BUFFER_MS = 15_000;
+const STABLE_PLAYBACK_MS = 30_000;
+const RECOVERY_DELAYS_MS = [1_000, 3_000, 8_000];
+const REFRESH_TRIGGER_HTTP_CODES = new Set([401, 403, 404, 410]);
 const audio = new Audio();
 let hlsPlayer = null;
+let hlsRecoveryTimer = null;
 let pendingSeek = null;
 let playerRequestId = 0;
 let trackStopPromise = null;
 let sleepTimer = null;
 let lastAudibleVolume = audio.volume;
+const recovery = {
+  wantsPlayback: false,
+  attempts: 0,
+  inFlight: false,
+  waitingForNetwork: false,
+  internalPause: false,
+  stallTimer: null,
+  retryTimer: null,
+  stableTimer: null,
+};
 audio.preload = "auto";
 
 let lastPlayTickMs = 0;
@@ -270,12 +288,290 @@ function seekTrack(position) {
   }
 }
 
-function resumeTrack() {
-  const { track, duration } = state.player;
-  if (track?.start_seconds != null && duration > 0 && getTrackPosition() >= duration) {
+function isBrowserOnline() {
+  return typeof navigator === "undefined" || navigator.onLine !== false;
+}
+
+function isRemoteTrack(track) {
+  return Boolean(track && (track.is_remote || track.stream_url || track.live_source || isHLSStream(track)));
+}
+
+function remoteTrackSource(track) {
+  if (track?.live_source === "asmr18" || track?.live_source === "asmrone") {
+    return track.live_source;
+  }
+  if (track && isHLSStream(track)) return "asmr18";
+  if (track?.is_remote || track?.stream_url) return "asmrone";
+  return "";
+}
+
+function clearRecoveryTimer(field) {
+  if (recovery[field] !== null) {
+    clearTimeout(recovery[field]);
+    recovery[field] = null;
+  }
+}
+
+function cancelRecovery({ resetAttempts = true, clearStatus = true } = {}) {
+  clearRecoveryTimer("stallTimer");
+  clearRecoveryTimer("retryTimer");
+  clearRecoveryTimer("stableTimer");
+  recovery.waitingForNetwork = false;
+  if (resetAttempts) recovery.attempts = 0;
+  if (clearStatus && state.player.status) {
+    state.player.status = "";
+  }
+}
+
+function pauseAudioInternally() {
+  recovery.internalPause = true;
+  try {
+    audio.pause();
+  } finally {
+    recovery.internalPause = false;
+  }
+}
+
+function waitForNetworkRecovery() {
+  clearRecoveryTimer("stallTimer");
+  clearRecoveryTimer("retryTimer");
+  clearRecoveryTimer("stableTimer");
+  recovery.waitingForNetwork = true;
+  state.player.playing = false;
+  lastPlayTickMs = 0;
+  state.player.error = "";
+  state.player.status = "等待网络恢复，随后将自动续播";
+  renderPlayerOnly();
+}
+
+function startStallWatchdog() {
+  if (!recovery.wantsPlayback || !isRemoteTrack(state.player.track)) return;
+  if (recovery.inFlight || recovery.retryTimer !== null || recovery.waitingForNetwork) return;
+  if (recovery.stallTimer !== null) return;
+  const generation = playerRequestId;
+  recovery.stallTimer = setTimeout(() => {
+    recovery.stallTimer = null;
+    if (generation !== playerRequestId || !recovery.wantsPlayback || audio.paused) return;
+    schedulePlaybackRecovery("stall");
+  }, STALLED_BUFFER_MS);
+}
+
+function onPlaybackConfirmed() {
+  clearRecoveryTimer("stallTimer");
+  if (state.player.status) {
+    state.player.status = "";
+    syncPlayerDOMFast();
+  }
+  if (recovery.attempts > 0 && recovery.stableTimer === null) {
+    const generation = playerRequestId;
+    recovery.stableTimer = setTimeout(() => {
+      recovery.stableTimer = null;
+      if (generation === playerRequestId && recovery.wantsPlayback && !audio.paused) {
+        recovery.attempts = 0;
+      }
+    }, STABLE_PLAYBACK_MS);
+  }
+}
+
+function normalizeRelPath(path) {
+  return String(path || "").replace(/\\/g, "/");
+}
+
+function remapQueueAfterRefresh(currentQueue, currentIndex, trackPos, mediaPos, refreshed, currentTrack, source) {
+  const workContext = {
+    workno: refreshed.workno || currentTrack.workno,
+    title: refreshed.title || currentTrack.workTitle || state.player.workTitle,
+    vas: Array.isArray(refreshed.vas) ? refreshed.vas : (currentTrack.workVas || state.player.workVas),
+    live_source: currentTrack.live_source || source || undefined,
+    live_category: currentTrack.live_category,
+  };
+  const refreshedTracks = withWorkContext(refreshed.tracks, workContext);
+  const byId = new Map();
+  const byRelPath = new Map();
+  const byOrd = new Map();
+  for (const track of refreshedTracks) {
+    byId.set(track.id, track);
+    const rel = normalizeRelPath(track.rel_path);
+    if (rel && !byRelPath.has(rel)) byRelPath.set(rel, track);
+    if (track.ord > 0 && !byOrd.has(track.ord)) byOrd.set(track.ord, track);
+  }
+  const findUpdated = (old) => {
+    if (old.workno !== workContext.workno) return old;
+    if (byId.has(old.id)) return byId.get(old.id);
+    if (old.start_seconds != null) {
+      const byStart = refreshedTracks.find((t) =>
+        t.start_seconds != null && Math.abs(t.start_seconds - old.start_seconds) < 1);
+      if (byStart) return byStart;
+    }
+    const rel = normalizeRelPath(old.rel_path);
+    if (rel && byRelPath.has(rel)) return byRelPath.get(rel);
+    if (old.ord > 0 && byOrd.has(old.ord)) return byOrd.get(old.ord);
+    return old;
+  };
+
+  const isSingleWorkQueue = currentQueue.length > 0 &&
+    currentQueue.every((t) => t.workno === workContext.workno);
+  const isSegmentedWork = currentTrack.start_seconds != null ||
+    currentTrack.source_track_id != null ||
+    refreshedTracks.some((t) => t.start_seconds != null);
+  if (isSingleWorkQueue && isSegmentedWork && !byId.has(currentTrack.id)) {
+    let targetIdx = refreshedTracks.findIndex((t) =>
+      mediaPos >= (t.start_seconds ?? 0) &&
+      (t.end_seconds == null || mediaPos < t.end_seconds));
+    if (targetIdx < 0) targetIdx = refreshedTracks.length - 1;
+    const targetTrack = refreshedTracks[targetIdx];
+    const relativePos = Math.max(0, mediaPos - (targetTrack.start_seconds ?? 0));
+    return {
+      tracks: refreshedTracks,
+      index: targetIdx,
+      position: relativePos,
+    };
+  }
+
+  const updatedQueue = currentQueue.map(findUpdated);
+  const updatedCurrent = updatedQueue[currentIndex] || currentTrack;
+  const clampedPos = updatedCurrent.duration > 0 && trackPos >= updatedCurrent.duration
+    ? Math.max(0, updatedCurrent.duration - 1)
+    : trackPos;
+  return {
+    tracks: updatedQueue,
+    index: currentIndex,
+    position: Math.max(0, clampedPos),
+  };
+}
+
+function schedulePlaybackRecovery(reason, fallbackError = "自动恢复失败，请点击播放重试") {
+  const track = state.player.track;
+  if (!track || !recovery.wantsPlayback || !isRemoteTrack(track)) {
+    pauseAudioInternally();
+    state.player.playing = false;
+    lastPlayTickMs = 0;
+    state.player.status = "";
+    state.player.error = fallbackError;
+    renderPlayerOnly();
+    return;
+  }
+  if (recovery.inFlight || recovery.retryTimer !== null || recovery.waitingForNetwork) return;
+  clearRecoveryTimer("stallTimer");
+  clearRecoveryTimer("stableTimer");
+  if (!isBrowserOnline()) {
+    pauseAudioInternally();
+    waitForNetworkRecovery();
+    return;
+  }
+  if (recovery.attempts >= RECOVERY_DELAYS_MS.length) {
+    recovery.wantsPlayback = false;
+    pauseAudioInternally();
+    state.player.playing = false;
+    lastPlayTickMs = 0;
+    state.player.status = "";
+    state.player.error = fallbackError;
+    renderPlayerOnly();
+    return;
+  }
+  const delay = RECOVERY_DELAYS_MS[recovery.attempts];
+  recovery.attempts += 1;
+  pauseAudioInternally();
+  state.player.playing = false;
+  lastPlayTickMs = 0;
+  state.player.error = "";
+  state.player.status = reason === "stall" ? "缓冲超时，准备自动重试…" : "连接中断，准备自动重试…";
+  renderPlayerOnly();
+  const generation = playerRequestId;
+  recovery.retryTimer = setTimeout(() => {
+    recovery.retryTimer = null;
+    if (generation !== playerRequestId || !recovery.wantsPlayback) return;
+    executePlaybackRecovery(fallbackError);
+  }, delay);
+}
+
+async function executePlaybackRecovery(fallbackError = "自动恢复失败，请点击播放重试") {
+  const currentTrack = state.player.track;
+  if (recovery.inFlight || !recovery.wantsPlayback || !currentTrack) return;
+  if (!isBrowserOnline()) {
+    waitForNetworkRecovery();
+    return;
+  }
+  recovery.inFlight = true;
+  const generation = playerRequestId;
+  const currentQueue = state.player.queue;
+  const currentIndex = state.player.queueIndex;
+  const folderScope = state.player.folderScope;
+  const workno = state.player.workno || currentTrack.workno;
+  const trackPos = getTrackPosition();
+  const mediaPos = trackPos + (currentTrack.start_seconds ?? 0);
+  const source = remoteTrackSource(currentTrack);
+
+  state.player.status = "正在刷新播放地址…";
+  renderPlayerOnly();
+
+  let targetQueue = null;
+  let targetIndex = currentIndex;
+  let targetPos = trackPos;
+  if (workno && source) {
+    try {
+      const refreshed = await api(`/api/works/${encodeURIComponent(workno)}/sync-tracks?source=${source}`, {
+        method: "POST",
+      });
+      if (generation === playerRequestId && Array.isArray(refreshed?.tracks) && refreshed.tracks.length > 0) {
+        const remapped = remapQueueAfterRefresh(
+          currentQueue,
+          currentIndex,
+          trackPos,
+          mediaPos,
+          refreshed,
+          currentTrack,
+          source,
+        );
+        targetQueue = { tracks: remapped.tracks, folderScope };
+        targetIndex = remapped.index;
+        targetPos = remapped.position;
+      }
+    } catch (_) {
+      // Fall back to reloading the existing stream URL if upstream refresh fails temporarily.
+    }
+  }
+
+  recovery.inFlight = false;
+  if (generation !== playerRequestId || !recovery.wantsPlayback) return;
+
+  await playQueueIndex(targetIndex, targetPos, targetQueue, {
+    forceReload: true,
+    preservingRecovery: true,
+    fallbackError,
+  });
+}
+
+async function resumeTrack() {
+  const { track, duration, queueIndex } = state.player;
+  if (!track) return;
+  const wasRecovering = Boolean(
+    state.player.status || recovery.retryTimer !== null || recovery.waitingForNetwork,
+  );
+  cancelRecovery({ resetAttempts: true, clearStatus: true });
+  recovery.wantsPlayback = true;
+  if (track.start_seconds != null && duration > 0 && getTrackPosition() >= duration) {
     seekTrack(0);
   }
-  return audio.play();
+  const resumeAt = getTrackPosition();
+  const needsReload = wasRecovering ||
+    Boolean(audio.error) ||
+    audio.networkState === MEDIA_NETWORK_NO_SOURCE ||
+    (!hlsPlayer && !audio.src);
+  if (needsReload) {
+    await playQueueIndex(queueIndex, resumeAt, null, { forceReload: true });
+    return;
+  }
+  try {
+    await audio.play();
+  } catch (err) {
+    if (err.name === "AbortError" || err.name === "NotAllowedError") return;
+    if (err.name === "NotSupportedError") {
+      await playQueueIndex(queueIndex, resumeAt, null, { forceReload: true });
+      return;
+    }
+    throw err;
+  }
 }
 
 function buildHeartbeatPayload() {
@@ -331,12 +627,32 @@ function resetHeartbeatTimer() {
 
 audio.addEventListener("play", () => {
   if (audio.paused) return;
+  recovery.wantsPlayback = true;
   state.player.playing = true;
   lastPlayTickMs = performance.now();
   renderPlayerOnly();
 });
 
+audio.addEventListener("playing", () => {
+  if (audio.paused) return;
+  onPlaybackConfirmed();
+});
+
+audio.addEventListener("waiting", () => {
+  startStallWatchdog();
+});
+
+audio.addEventListener("stalled", () => {
+  startStallWatchdog();
+});
+
 audio.addEventListener("pause", () => {
+  clearRecoveryTimer("stallTimer");
+  clearRecoveryTimer("stableTimer");
+  if (!recovery.internalPause && !audio.ended) {
+    recovery.wantsPlayback = false;
+    cancelRecovery({ resetAttempts: true, clearStatus: true });
+  }
   if (!state.player.playing || !audio.paused) return;
   accumulateListened();
   lastPlayTickMs = 0;
@@ -382,16 +698,45 @@ audio.addEventListener("ended", async () => {
   if (audio.ended) await advanceAfterTrack();
 });
 
+audio.addEventListener("error", () => {
+  if (!state.player.track || hlsPlayer || !audio.src) return;
+  if (isRemoteTrack(state.player.track) && recovery.wantsPlayback) {
+    schedulePlaybackRecovery("error", "音轨加载失败，请重试");
+    return;
+  }
+  state.player.playing = false;
+  lastPlayTickMs = 0;
+  state.player.error = "音轨加载失败，请重试";
+  renderPlayerOnly();
+});
+
 async function advanceAfterTrack() {
   if (trackStopPromise) return;
   if (state.player.queueIndex + 1 < state.player.queue.length) {
     await playQueueIndex(state.player.queueIndex + 1, 0);
   } else {
+    recovery.wantsPlayback = false;
+    cancelRecovery({ resetAttempts: true, clearStatus: true });
     const stopped = stopCurrentTrack();
     renderPlayerOnly();
     await stopped;
   }
 }
+
+window.addEventListener("offline", () => {
+  if (!recovery.wantsPlayback || !isRemoteTrack(state.player.track)) return;
+  if (recovery.retryTimer !== null || recovery.stallTimer !== null || recovery.inFlight) {
+    pauseAudioInternally();
+    waitForNetworkRecovery();
+  }
+});
+
+window.addEventListener("online", () => {
+  if (!recovery.waitingForNetwork || !recovery.wantsPlayback || !state.player.track) return;
+  recovery.waitingForNetwork = false;
+  recovery.attempts = 0;
+  executePlaybackRecovery();
+});
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden" && state.player.track) {
@@ -431,7 +776,7 @@ function syncPlayerDOMFast() {
   if (elapsedEl) elapsedEl.textContent = state.player.currentTime ? fmtSec(state.player.currentTime) : "00:00";
   if (durationEl) durationEl.textContent = fmtSec(state.player.duration);
   if (subEl) {
-    const text = state.player.error || (state.player.showSubtitles ? state.player.activeSubtitle : "");
+    const text = state.player.error || state.player.status || (state.player.showSubtitles ? state.player.activeSubtitle : "");
     if (subEl.textContent !== text) subEl.textContent = text;
     subEl.hidden = !text;
   }
@@ -453,7 +798,7 @@ function stopCurrentTrack() {
   const heartbeat = sendHeartbeat(false);
   state.player.playing = false;
   lastPlayTickMs = 0;
-  audio.pause();
+  pauseAudioInternally();
   trackStopPromise = heartbeat.finally(() => {
     trackStopPromise = null;
   });
@@ -461,6 +806,10 @@ function stopCurrentTrack() {
 }
 
 function clearPlaybackSource() {
+  if (hlsRecoveryTimer !== null) {
+    clearTimeout(hlsRecoveryTimer);
+    hlsRecoveryTimer = null;
+  }
   if (hlsPlayer) {
     hlsPlayer.destroy();
     hlsPlayer = null;
@@ -484,23 +833,23 @@ function buildHlsConfig(startPosition) {
     nudgeMaxRetry: 6,
     manifestLoadPolicy: {
       default: {
-        maxTimeToFirstByteMs: 20_000,
-        maxLoadTimeMs: 30_000,
+        maxTimeToFirstByteMs: 35_000,
+        maxLoadTimeMs: 45_000,
         timeoutRetry: { maxNumRetry: 4, retryDelayMs: 500, maxRetryDelayMs: 4000 },
         errorRetry: { maxNumRetry: 4, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
       },
     },
     playlistLoadPolicy: {
       default: {
-        maxTimeToFirstByteMs: 20_000,
-        maxLoadTimeMs: 30_000,
+        maxTimeToFirstByteMs: 35_000,
+        maxLoadTimeMs: 45_000,
         timeoutRetry: { maxNumRetry: 4, retryDelayMs: 500, maxRetryDelayMs: 4000 },
         errorRetry: { maxNumRetry: 4, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
       },
     },
     fragLoadPolicy: {
       default: {
-        maxTimeToFirstByteMs: 20_000,
+        maxTimeToFirstByteMs: 35_000,
         maxLoadTimeMs: 120_000,
         timeoutRetry: { maxNumRetry: 6, retryDelayMs: 500, maxRetryDelayMs: 4000 },
         errorRetry: { maxNumRetry: 6, retryDelayMs: 500, maxRetryDelayMs: 8000 },
@@ -510,15 +859,18 @@ function buildHlsConfig(startPosition) {
 }
 
 function canReusePlaybackSource(prevTrack, nextTrack) {
-  if (!prevTrack || !nextTrack || state.player.error) return false;
+  if (!prevTrack || !nextTrack || state.player.error || state.player.status) return false;
   if (prevTrack.source_track_id == null || prevTrack.source_track_id !== nextTrack.source_track_id) {
     return false;
   }
+  if (audio.error || audio.networkState === MEDIA_NETWORK_NO_SOURCE) return false;
   return audio.readyState > 0 && Boolean(hlsPlayer || audio.src);
 }
 
 async function resetPlayer() {
   ++playerRequestId;
+  recovery.wantsPlayback = false;
+  cancelRecovery({ resetAttempts: true, clearStatus: true });
   await stopCurrentTrack();
   clearPlaybackSource();
   pendingSeek = null;
@@ -538,23 +890,35 @@ async function resetPlayer() {
     incognito: false,
     cues: [],
     activeSubtitle: "",
+    status: "",
     error: "",
   });
 }
 
-async function playQueueIndex(idx, resumeSec = null, nextQueue = null) {
+async function playQueueIndex(
+  idx,
+  resumeSec = null,
+  nextQueue = null,
+  { forceReload = false, preservingRecovery = false, fallbackError = "音轨加载失败，请重试" } = {},
+) {
   const p = state.player;
   const tracks = nextQueue?.tracks ?? p.queue;
   const tr = tracks[idx];
   if (!tr) return;
   const requestId = ++playerRequestId;
+  if (preservingRecovery) {
+    cancelRecovery({ resetAttempts: false, clearStatus: false });
+  } else {
+    cancelRecovery({ resetAttempts: true, clearStatus: true });
+  }
+  recovery.wantsPlayback = true;
 
   const duration = tr.duration ?? 0;
   let startAt = Math.max(0, resumeSec ?? tr.play_position ?? 0);
   if (tr.start_seconds != null && duration > 0 && startAt >= duration) startAt = 0;
   const mediaStart = startAt + (tr.start_seconds ?? 0);
 
-  if (canReusePlaybackSource(p.track, tr)) {
+  if (!forceReload && canReusePlaybackSource(p.track, tr)) {
     // Capture outgoing segment history synchronously before updating track state.
     sendHeartbeat(false);
     Object.assign(p, {
@@ -627,27 +991,58 @@ async function playQueueIndex(idx, resumeSec = null, nextQueue = null) {
     hlsPlayer.attachMedia(audio);
     let networkRecoveries = 0;
     let mediaRecoveries = 0;
+    let resumeOnHlsReady = false;
+    const resumeAfterRecovery = () => {
+      if (!resumeOnHlsReady || requestId !== playerRequestId) return;
+      resumeOnHlsReady = false;
+      if (audio.paused) {
+        audio.play().catch(() => {});
+      }
+    };
     if (window.Hls.Events?.FRAG_BUFFERED) {
       hlsPlayer.on(window.Hls.Events.FRAG_BUFFERED, () => {
         if (requestId === playerRequestId) networkRecoveries = 0;
       });
     }
+    if (window.Hls.Events?.MANIFEST_PARSED) {
+      hlsPlayer.on(window.Hls.Events.MANIFEST_PARSED, resumeAfterRecovery);
+    }
+    if (window.Hls.Events?.MEDIA_ATTACHED) {
+      hlsPlayer.on(window.Hls.Events.MEDIA_ATTACHED, resumeAfterRecovery);
+    }
     hlsPlayer.on(window.Hls.Events.ERROR, (_event, data) => {
       if (!data.fatal || requestId !== playerRequestId) return;
       const errorTypes = window.Hls.ErrorTypes;
-      if (data.type === errorTypes?.NETWORK_ERROR && networkRecoveries < HLS_MAX_RECOVERIES && typeof hlsPlayer?.startLoad === "function") {
+      const errorDetails = window.Hls.ErrorDetails;
+      const responseCode = Number(data.response?.code || 0);
+      const isManifestError = data.details === (errorDetails?.MANIFEST_LOAD_ERROR ?? "manifestLoadError") ||
+        data.details === (errorDetails?.MANIFEST_LOAD_TIMEOUT ?? "manifestLoadTimeOut");
+      const needsUpstreamRefresh = REFRESH_TRIGGER_HTTP_CODES.has(responseCode);
+      if (data.type === errorTypes?.NETWORK_ERROR && !needsUpstreamRefresh && networkRecoveries < HLS_MAX_RECOVERIES) {
         networkRecoveries += 1;
-        hlsPlayer.startLoad();
-        return;
+        if (isManifestError && typeof hlsPlayer?.loadSource === "function") {
+          resumeOnHlsReady = true;
+          if (hlsRecoveryTimer !== null) clearTimeout(hlsRecoveryTimer);
+          hlsRecoveryTimer = setTimeout(() => {
+            hlsRecoveryTimer = null;
+            if (requestId === playerRequestId && hlsPlayer) {
+              hlsPlayer.loadSource(streamURL);
+            }
+          }, HLS_MANIFEST_RETRY_DELAY_MS);
+          return;
+        }
+        if (typeof hlsPlayer?.startLoad === "function") {
+          hlsPlayer.startLoad();
+          return;
+        }
       }
       if (data.type === errorTypes?.MEDIA_ERROR && mediaRecoveries < HLS_MAX_RECOVERIES && typeof hlsPlayer?.recoverMediaError === "function") {
         mediaRecoveries += 1;
+        resumeOnHlsReady = !audio.paused || p.playing;
         hlsPlayer.recoverMediaError();
         return;
       }
-      audio.pause();
-      p.error = "播放源加载失败，请检查代理设置或重新采集该作品";
-      renderPlayerOnly();
+      schedulePlaybackRecovery("error", "播放源加载失败，请检查代理设置或重新采集该作品");
     });
   } else {
     audio.src = streamURL;
@@ -660,7 +1055,11 @@ async function playQueueIndex(idx, resumeSec = null, nextQueue = null) {
     await audio.play();
   } catch (err) {
     if (requestId !== playerRequestId || err.name === "AbortError" || err.name === "NotAllowedError" || p.error) return;
-    p.error = "音轨加载失败，请重试";
+    if (isRemoteTrack(tr) && recovery.wantsPlayback) {
+      schedulePlaybackRecovery("error", fallbackError);
+      return;
+    }
+    p.error = fallbackError;
     renderPlayerOnly();
   }
 }
@@ -1426,6 +1825,8 @@ function setSleepTimer(minutes) {
   sleepTimer = setTimeout(() => {
     sleepTimer = null;
     p.sleepDeadline = 0;
+    recovery.wantsPlayback = false;
+    cancelRecovery({ resetAttempts: true, clearStatus: true });
     audio.pause();
     renderPlayerOnly();
   }, delay);
@@ -1493,7 +1894,7 @@ function renderPlayerHTML() {
     ? `data-action="open-work" data-workno="${esc(p.workno)}"${liveWorkAttributes(p.track)}${trackAttr} data-live-cached="1" aria-controls="drawer-region" title="查看作品详情"`
     : "disabled";
   const credit = p.workVas.join(" / ") || p.workTitle;
-  const subtitle = p.error || (p.showSubtitles ? p.activeSubtitle : "");
+  const subtitle = p.error || p.status || (p.showSubtitles ? p.activeSubtitle : "");
   const favorite = Boolean(p.workno && isFavorite(p.workno));
   const muted = audio.muted || audio.volume === 0;
   const maxSeek = Math.max(1, Math.floor(p.duration));
@@ -2257,7 +2658,7 @@ document.addEventListener("click", async (e) => {
         break;
       case "player-toggle":
         if (!state.player.track) return;
-        if (state.player.error) await playQueueIndex(state.player.queueIndex, state.player.currentTime);
+        if (state.player.error) await playQueueIndex(state.player.queueIndex, state.player.currentTime, null, { forceReload: true });
         else if (audio.paused) await resumeTrack();
         else audio.pause();
         break;
@@ -2282,7 +2683,7 @@ document.addEventListener("click", async (e) => {
         const index = Number(target.dataset.index);
         if (index !== state.player.queueIndex) await playQueueIndex(index, 0);
         else if (audio.paused) {
-          if (state.player.error) await playQueueIndex(index, state.player.currentTime);
+          if (state.player.error) await playQueueIndex(index, state.player.currentTime, null, { forceReload: true });
           else await resumeTrack();
         }
         break;

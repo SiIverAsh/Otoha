@@ -13,7 +13,16 @@ import (
 	"github.com/SiIverAsh/otoha/internal/config"
 	"github.com/SiIverAsh/otoha/internal/db"
 	"github.com/SiIverAsh/otoha/internal/search"
+	"github.com/SiIverAsh/otoha/internal/stream"
 )
+
+func newASMR18Client(proxy string, interval time.Duration) (*asmr18.Client, error) {
+	tr, err := stream.PooledTransport(proxy)
+	if err != nil {
+		return nil, err
+	}
+	return asmr18.NewWithTransport(tr, interval), nil
+}
 
 const DefaultASMR18Workers = 4
 
@@ -88,7 +97,7 @@ func SyncASMR18(ctx context.Context, store *db.Store, index *search.Engine, cfg 
 	if opts.IntervalSec != nil {
 		interval = time.Duration(*opts.IntervalSec * float64(time.Second))
 	}
-	client, err := asmr18.New(snap.ScraperProxy, interval)
+	client, err := newASMR18Client(snap.ScraperProxy, interval)
 	if err != nil {
 		return ASMR18Progress{}, err
 	}

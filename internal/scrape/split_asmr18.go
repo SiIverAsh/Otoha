@@ -55,7 +55,7 @@ func SplitASMR18Tracks(ctx context.Context, store *db.Store, cfg *config.Config,
 		if err != nil {
 			return err
 		}
-		sources.media, err = asmr18.New(snap.ScraperProxy, asmr18.DefaultInterval)
+		sources.media, err = newASMR18Client(snap.ScraperProxy, asmr18.DefaultInterval)
 		if err != nil {
 			return err
 		}

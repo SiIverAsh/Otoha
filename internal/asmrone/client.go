@@ -18,6 +18,16 @@ import (
 	"github.com/SiIverAsh/otoha/internal/dlsite"
 )
 
+const (
+	defaultMirrorTimeout   = 5 * time.Second
+	maxStickyMirrorEntries = 32
+)
+
+var (
+	stickyMirrorsMu sync.RWMutex
+	stickyMirrors   = make(map[string]string)
+)
+
 // DefaultBaseURLs lists the public asmr.one API mirrors in failover order.
 var DefaultBaseURLs = []string{
 	"https://api.asmr-200.com",
@@ -33,20 +43,34 @@ type Options struct {
 	ProxyURL       string
 	MinInterval    time.Duration
 	RequestTimeout time.Duration
+	MirrorTimeout  time.Duration     // per-mirror attempt timeout when multiple mirrors exist
+	StickyMirror   bool              // prefer the last working mirror first across requests
 	Transport      http.RoundTripper // optional shared proxy/rate-limited transport
 }
 
 type Client struct {
 	opts       Options
+	mirrorKey  string
 	httpClient *http.Client
 	rateMu     sync.Mutex
 	lastReqAt  time.Time
 }
 
-func New(opts Options) (*Client, error) {
-	if len(opts.BaseURLs) == 0 {
-		opts.BaseURLs = DefaultBaseURLs
+func normalizeBaseURLs(raw []string) []string {
+	cleaned := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		if trimmed := strings.TrimRight(strings.TrimSpace(entry), "/"); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
 	}
+	if len(cleaned) == 0 {
+		cleaned = append([]string(nil), DefaultBaseURLs...)
+	}
+	return cleaned
+}
+
+func New(opts Options) (*Client, error) {
+	opts.BaseURLs = normalizeBaseURLs(opts.BaseURLs)
 	if opts.Locale == "" {
 		opts.Locale = "zh_cn"
 	}
@@ -59,6 +83,15 @@ func New(opts Options) (*Client, error) {
 	if opts.RequestTimeout <= 0 {
 		opts.RequestTimeout = 20 * time.Second
 	}
+	if opts.MirrorTimeout <= 0 {
+		if len(opts.BaseURLs) > 1 {
+			opts.MirrorTimeout = min(defaultMirrorTimeout, opts.RequestTimeout)
+		} else {
+			opts.MirrorTimeout = opts.RequestTimeout
+		}
+	} else if opts.MirrorTimeout > opts.RequestTimeout {
+		opts.MirrorTimeout = opts.RequestTimeout
+	}
 	tr := opts.Transport
 	if tr == nil {
 		var err error
@@ -69,8 +102,59 @@ func New(opts Options) (*Client, error) {
 	}
 	return &Client{
 		opts:       opts,
+		mirrorKey:  strings.Join(opts.BaseURLs, "\x00"),
 		httpClient: &http.Client{Transport: tr, Timeout: opts.RequestTimeout},
 	}, nil
+}
+
+func (c *Client) orderedMirrors() []string {
+	if !c.opts.StickyMirror || len(c.opts.BaseURLs) <= 1 {
+		return c.opts.BaseURLs
+	}
+	stickyMirrorsMu.RLock()
+	preferred := stickyMirrors[c.mirrorKey]
+	stickyMirrorsMu.RUnlock()
+	if preferred == "" || c.opts.BaseURLs[0] == preferred {
+		return c.opts.BaseURLs
+	}
+	ordered := make([]string, 0, len(c.opts.BaseURLs))
+	found := false
+	for _, base := range c.opts.BaseURLs {
+		if base == preferred {
+			found = true
+			continue
+		}
+		ordered = append(ordered, base)
+	}
+	if !found {
+		return c.opts.BaseURLs
+	}
+	return append([]string{preferred}, ordered...)
+}
+
+func (c *Client) recordMirrorSuccess(base string) {
+	if !c.opts.StickyMirror || len(c.opts.BaseURLs) <= 1 || base == "" {
+		return
+	}
+	stickyMirrorsMu.RLock()
+	alreadyPreferred := stickyMirrors[c.mirrorKey] == base
+	stickyMirrorsMu.RUnlock()
+	if alreadyPreferred {
+		return
+	}
+	stickyMirrorsMu.Lock()
+	if len(stickyMirrors) >= maxStickyMirrorEntries {
+		clear(stickyMirrors)
+	}
+	stickyMirrors[c.mirrorKey] = base
+	stickyMirrorsMu.Unlock()
+}
+
+func (c *Client) mirrorContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if c.opts.MirrorTimeout > 0 && c.opts.MirrorTimeout < c.opts.RequestTimeout {
+		return context.WithTimeout(ctx, c.opts.MirrorTimeout)
+	}
+	return ctx, func() {}
 }
 
 func (c *Client) waitRateLimit(ctx context.Context) error {
@@ -99,12 +183,16 @@ func (c *Client) Fetch(ctx context.Context, workno string) (*dlsite.Metadata, er
 	}
 
 	var lastErr error
-	for _, base := range c.opts.BaseURLs {
-		raw, err := c.getWorkInfo(ctx, strings.TrimRight(base, "/"), wno)
+	for _, base := range c.orderedMirrors() {
+		mirrorCtx, cancel := c.mirrorContext(ctx)
+		raw, err := c.getWorkInfo(mirrorCtx, base, wno)
+		cancel()
 		switch {
 		case err == nil:
+			c.recordMirrorSuccess(base)
 			return c.toMetadata(raw, wno), nil
 		case errors.Is(err, dlsite.ErrWorkNotFound):
+			c.recordMirrorSuccess(base)
 			return nil, dlsite.ErrWorkNotFound // 404/400: work absent across mirrors, stop immediately
 		case ctx.Err() != nil:
 			return nil, ctx.Err()
@@ -199,8 +287,10 @@ func (c *Client) fetchWorksPage(ctx context.Context, endpoint string, page, page
 	suffix := endpoint + "?" + query.Encode()
 
 	var lastErr error
-	for _, base := range c.opts.BaseURLs {
-		body, err := c.getRawJSON(ctx, strings.TrimRight(base, "/")+suffix)
+	for _, base := range c.orderedMirrors() {
+		mirrorCtx, cancel := c.mirrorContext(ctx)
+		body, err := c.getRawJSON(mirrorCtx, base+suffix)
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, PaginationInfo{}, ctx.Err()
@@ -213,6 +303,7 @@ func (c *Client) fetchWorksPage(ctx context.Context, endpoint string, page, page
 			lastErr = fmt.Errorf("asmrone: decode works page %d: %w", page, err)
 			continue
 		}
+		c.recordMirrorSuccess(base)
 		items := make([]*dlsite.Metadata, 0, len(pageResp.Works))
 		for i := range pageResp.Works {
 			item := &pageResp.Works[i]
@@ -239,8 +330,10 @@ func (c *Client) FetchTracks(ctx context.Context, numericID int) (*TracksBundle,
 	suffix := fmt.Sprintf("/api/tracks/%d", numericID)
 
 	var lastErr error
-	for _, base := range c.opts.BaseURLs {
-		body, err := c.getRawJSON(ctx, strings.TrimRight(base, "/")+suffix)
+	for _, base := range c.orderedMirrors() {
+		mirrorCtx, cancel := c.mirrorContext(ctx)
+		body, err := c.getRawJSON(mirrorCtx, base+suffix)
+		cancel()
 		switch {
 		case err == nil:
 			var nodes []RemoteNode
@@ -248,8 +341,10 @@ func (c *Client) FetchTracks(ctx context.Context, numericID int) (*TracksBundle,
 				lastErr = uErr
 				continue
 			}
+			c.recordMirrorSuccess(base)
 			return flattenRemoteNodes(nodes), nil
 		case errors.Is(err, dlsite.ErrWorkNotFound):
+			c.recordMirrorSuccess(base)
 			return nil, dlsite.ErrWorkNotFound
 		case ctx.Err() != nil:
 			return nil, ctx.Err()
@@ -261,8 +356,12 @@ func (c *Client) FetchTracks(ctx context.Context, numericID int) (*TracksBundle,
 }
 
 func (c *Client) getRawJSON(ctx context.Context, reqURL string) ([]byte, error) {
+	attempts := 1
+	if len(c.opts.BaseURLs) <= 1 {
+		attempts = 2
+	}
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			timer := time.NewTimer(600 * time.Millisecond)
 			select {

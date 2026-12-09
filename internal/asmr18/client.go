@@ -74,13 +74,19 @@ func New(proxy string, interval time.Duration) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	return NewWithTransport(tr, interval), nil
+}
+
+// NewWithTransport builds an ASMR18 client using a caller-supplied transport
+// (such as stream.PooledTransport) so online requests share one connection pool.
+func NewWithTransport(tr http.RoundTripper, interval time.Duration) *Client {
 	client := &http.Client{Transport: tr, Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || (req.URL.Host != "asmr18.fans" && !ValidMediaURL(req.URL.String())) {
 			return fmt.Errorf("unsupported ASMR18 redirect")
 		}
 		return nil
 	}}
-	return &Client{http: client, interval: interval}, nil
+	return &Client{http: client, interval: interval}
 }
 
 var workPath = regexp.MustCompile(`^/(boys|girls|allages)/(rj(?:[0-9]{8}|[0-9]{6}))/\z`)
@@ -130,8 +136,11 @@ func (c *Client) get(ctx context.Context, raw string) ([]byte, error) {
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Otoha/1.0)")
 	req.Header.Set("Referer", BaseURL+"/")
-	if err := c.waitRateLimit(ctx); err != nil {
-		return nil, err
+	req.Header.Set("Origin", BaseURL)
+	if !ValidMediaURL(raw) {
+		if err := c.waitRateLimit(ctx); err != nil {
+			return nil, err
+		}
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -287,13 +296,15 @@ func unpack(s string) string {
 	})
 }
 
+var validMediaHost = regexp.MustCompile(`^cdn[0-9]+\.cloudintech\.net$`)
+
 // ValidMediaURL keeps imported playback sources on the site's public CDN.
 func ValidMediaURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return false
 	}
-	return u.Scheme == "https" && u.User == nil && u.Port() == "" && regexp.MustCompile(`^cdn[0-9]+\.cloudintech\.net$`).MatchString(u.Hostname()) && strings.HasPrefix(u.Path, "/file/") && strings.HasSuffix(u.Path, ".m3u8")
+	return u.Scheme == "https" && u.User == nil && u.Port() == "" && validMediaHost.MatchString(u.Hostname()) && strings.HasPrefix(u.Path, "/file/") && strings.HasSuffix(u.Path, ".m3u8")
 }
 
 func Parse(raw, html string) (*Work, error) {

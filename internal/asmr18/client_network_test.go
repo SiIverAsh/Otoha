@@ -218,3 +218,32 @@ func TestSuccessfulChallengeResponseIsNotParsedAsWork(t *testing.T) {
 		t.Fatalf("expected challenge-header signal, got %v", err)
 	}
 }
+
+func TestCDNProbeSendsOriginAndSkipsSiteRateLimit(t *testing.T) {
+	var seenOrigins []string
+	c := NewWithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		seenOrigins = append(seenOrigins, r.Header.Get("Origin"))
+		if r.Header.Get("Referer") != BaseURL+"/" {
+			t.Errorf("unexpected Referer %q", r.Header.Get("Referer"))
+		}
+		if r.URL.Host == "asmr18.fans" {
+			return responseFor(r, http.StatusOK, `<h1>Work</h1><script>const src='https://cdn3.cloudintech.net/file/RJ123456/1.m3u8';</script>`), nil
+		}
+		return responseFor(r, http.StatusOK, "#EXTM3U\n#EXTINF:15,\nseg.ts\n#EXT-X-ENDLIST\n"), nil
+	}), 500*time.Millisecond)
+
+	start := time.Now()
+	work, err := c.Fetch(context.Background(), BaseURL+"/allages/rj123456/")
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 300*time.Millisecond {
+		t.Fatalf("CDN manifest probe waited on HTML site rate limit: %s", elapsed)
+	}
+	if len(work.Tracks) != 1 || work.Tracks[0].Duration != 15 {
+		t.Fatalf("unexpected work tracks: %+v", work.Tracks)
+	}
+	if len(seenOrigins) != 2 || seenOrigins[0] != BaseURL || seenOrigins[1] != BaseURL {
+		t.Fatalf("expected Origin=%q on both requests, got %v", BaseURL, seenOrigins)
+	}
+}

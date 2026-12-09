@@ -90,15 +90,22 @@ function fakeResponse(body) {
   return { ok: true, json: async () => body };
 }
 
-function createPlayer(workDetail, { elements = new Map(), preferences = new Map(), clipboard, prompt } = {}) {
+function createPlayer(
+  workDetail,
+  { elements = new Map(), preferences = new Map(), clipboard, prompt, onSyncTracks } = {},
+) {
   const heartbeats = [];
+  const syncRequests = [];
   const subtitle = { textContent: "", hidden: true };
   const pendingSubtitles = new Map();
+  const windowTarget = new EventTarget();
+  const navigatorState = { clipboard, onLine: true };
   const hls = {
     source: null,
     destroyed: false,
     instances: 0,
     config: null,
+    loadSourceCalls: 0,
     startLoadCalls: 0,
     recoverMediaCalls: 0,
     listeners: new Map(),
@@ -109,11 +116,21 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
     },
   };
   let clickListener;
-  let sleepSchedule;
+  let nextTimerId = 1;
+  const timers = new Map();
 
   class FakeHls {
-    static Events = { ERROR: "error", FRAG_BUFFERED: "fragBuffered" };
+    static Events = {
+      ERROR: "error",
+      FRAG_BUFFERED: "fragBuffered",
+      MANIFEST_PARSED: "manifestParsed",
+      MEDIA_ATTACHED: "mediaAttached",
+    };
     static ErrorTypes = { NETWORK_ERROR: "networkError", MEDIA_ERROR: "mediaError" };
+    static ErrorDetails = {
+      MANIFEST_LOAD_ERROR: "manifestLoadError",
+      MANIFEST_LOAD_TIMEOUT: "manifestLoadTimeOut",
+    };
 
     static isSupported() {
       return true;
@@ -127,6 +144,7 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
 
     loadSource(url) {
       hls.source = url;
+      hls.loadSourceCalls++;
     }
 
     attachMedia() {}
@@ -154,8 +172,13 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
     Audio: FakeAudio,
     FormData,
     performance: { now: () => 1000 },
-    window: { Hls: FakeHls, matchMedia: () => new EventTarget(), addEventListener() {}, prompt },
-    navigator: { clipboard },
+    window: {
+      Hls: FakeHls,
+      matchMedia: () => new EventTarget(),
+      addEventListener: (type, listener) => windowTarget.addEventListener(type, listener),
+      prompt,
+    },
+    navigator: navigatorState,
     handleLibraryAction: () => false,
     isFavorite: () => false,
     localStorage: {
@@ -180,24 +203,34 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
         const trackId = Number(path.slice(subtitlePath.length));
         return new Promise((resolve) => pendingSubtitles.set(trackId, resolve));
       }
+      if (path.includes("/sync-tracks")) {
+        syncRequests.push({ path, method: options?.method });
+        if (onSyncTracks) {
+          return onSyncTracks(path, options);
+        }
+        return fakeResponse({});
+      }
       assert.equal(path, "/api/history/heartbeat");
       heartbeats.push(JSON.parse(options.body));
       return fakeResponse({});
     },
     setTimeout(callback, delay) {
-      sleepSchedule = { callback, delay };
-      return 1;
+      const id = nextTimerId++;
+      timers.set(id, { id, callback, delay });
+      return id;
     },
-    clearTimeout() {
-      sleepSchedule = undefined;
+    clearTimeout(id) {
+      timers.delete(id);
     },
   });
 
   return {
     ...app,
     heartbeats,
+    syncRequests,
     subtitle,
     hls,
+    timers,
     clickAction(action, dataset = {}) {
       return clickListener({ target: {
         dataset: { action, ...dataset },
@@ -205,7 +238,7 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
       } });
     },
     get sleepSchedule() {
-      return sleepSchedule;
+      return [...timers.values()].at(-1);
     },
     resolveSubtitle(trackId, text) {
       pendingSubtitles.get(trackId)(fakeResponse({
@@ -214,9 +247,20 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
       }));
     },
     expireSleepTimer() {
-      const { callback } = sleepSchedule;
-      sleepSchedule = undefined;
-      callback();
+      const timer = [...timers.values()].at(-1);
+      timers.delete(timer.id);
+      timer.callback();
+    },
+    async runTimer(delay) {
+      const timer = [...timers.values()].find((entry) => entry.delay === delay);
+      assert.ok(timer, `Expected scheduled timer with delay ${delay}ms, active: ${[...timers.values()].map((t) => t.delay)}`);
+      timers.delete(timer.id);
+      await timer.callback();
+      await setImmediate();
+    },
+    setOnline(online) {
+      navigatorState.onLine = online;
+      windowTarget.dispatchEvent(new Event(online ? "online" : "offline"));
     },
   };
 }
@@ -765,5 +809,199 @@ test("HLS starts directly at a segment offset and recovers from transient fatal 
 
   app.hls.emit("error", { fatal: true, type: "networkError" });
   assert.equal(app.audio.paused, true);
+  assert.equal(app.player.error, "");
+  assert.match(app.player.status, /自动重试/);
+
+  // Exhaust the 3 backoff attempts (1s -> 3s -> 8s) with persistent fatal errors.
+  for (const delay of [1_000, 3_000, 8_000]) {
+    await app.runTimer(delay);
+    // Exhaust local hls.js retries on the reloaded instance to trigger next backoff.
+    app.hls.emit("error", { fatal: true, type: "networkError" });
+    app.hls.emit("error", { fatal: true, type: "networkError" });
+    app.hls.emit("error", { fatal: true, type: "networkError" });
+  }
+  assert.equal(app.syncRequests.length, 3);
+  assert.equal(app.audio.paused, true);
   assert.match(app.player.error, /播放源加载失败/);
+});
+
+test("buffering stall triggers sync-tracks URL refresh, remaps split segment position, and resets after stable playback", async () => {
+  const refreshedSegments = [
+    { id: 201, title: "第一幕", rel_path: "ASMR18/seg1.m3u8", source_track_id: 199, start_seconds: 0, end_seconds: 300, duration: 300, is_remote: true, stream_url: "https://cdn4.cloudintech.net/file/RJ100002/new.m3u8" },
+    { id: 202, title: "第二幕", rel_path: "ASMR18/seg2.m3u8", source_track_id: 199, start_seconds: 300, end_seconds: 360, duration: 60, is_remote: true, stream_url: "https://cdn4.cloudintech.net/file/RJ100002/new.m3u8" },
+  ];
+  const app = createPlayer(undefined, {
+    onSyncTracks: async () => fakeResponse({
+      workno: secondTrack.workno,
+      title: secondTrack.workTitle,
+      vas: secondTrack.workVas,
+      tracks: refreshedSegments,
+    }),
+  });
+  const oldSegment = {
+    ...secondTrack,
+    id: 102,
+    source_track_id: 99,
+    start_seconds: 300,
+    end_seconds: 345,
+    streamIsHLS: true,
+    is_remote: true,
+  };
+  await app.playQueueIndex(0, 10, { tracks: [oldSegment], folderScope: "ASMR18" });
+  app.audio.loadMetadata();
+  app.audio.currentTime = 318;
+  app.audio.dispatchEvent(new Event("waiting"));
+
+  await app.runTimer(15_000);
+  assert.match(app.player.status, /缓冲超时/);
+
+  await app.runTimer(1_000);
+  assert.deepEqual(app.syncRequests, [{
+    path: `/api/works/${secondTrack.workno}/sync-tracks?source=asmr18`,
+    method: "POST",
+  }]);
+  assert.equal(app.player.track.id, 202);
+  assert.equal(app.hls.source, "/api/stream/202");
+  assert.equal(app.hls.config.startPosition, 318);
+  assert.equal(app.audio.paused, false);
+
+  app.audio.dispatchEvent(new Event("playing"));
+  assert.equal(app.player.status, "");
+  await app.runTimer(30_000);
+
+  // After 30s of stable playback, attempt budget is reset so another stall starts at 1s.
+  app.audio.dispatchEvent(new Event("stalled"));
+  await app.runTimer(15_000);
+  assert.ok([...app.timers.values()].some((t) => t.delay === 1_000));
+});
+
+test("HTTP 403/404 HLS error skips local startLoad and refreshes stream URL via sync-tracks", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([{ ...firstTrack, streamIsHLS: true }], 0);
+
+  app.hls.emit("error", { fatal: true, type: "networkError", response: { code: 403 } });
+  assert.equal(app.hls.startLoadCalls, 0);
+  assert.match(app.player.status, /自动重试/);
+
+  await app.runTimer(1_000);
+  assert.equal(app.syncRequests[0]?.path, `/api/works/${firstTrack.workno}/sync-tracks?source=asmr18`);
+  assert.equal(app.hls.instances, 2);
+});
+
+test("offline pauses remote recovery and returning online refreshes and resumes automatically", async () => {
+  const app = createPlayer(undefined, {
+    onSyncTracks: async () => fakeResponse({
+      workno: firstTrack.workno,
+      title: firstTrack.workTitle,
+      vas: firstTrack.workVas,
+      tracks: [{
+        ...firstTrack,
+        id: 55,
+        rel_path: "audio/01.mp3",
+        is_remote: true,
+        stream_url: "https://media.example/fresh.mp3",
+      }],
+    }),
+  });
+  await app.playSavedQueue([{
+    ...firstTrack,
+    rel_path: "audio/01.mp3",
+    is_remote: true,
+    stream_url: "https://media.example/expired.mp3",
+  }], 0);
+  app.audio.loadMetadata();
+  app.audio.currentTime = 14;
+
+  app.setOnline(false);
+  app.audio.error = { code: 2 };
+  app.audio.dispatchEvent(new Event("error"));
+
+  assert.equal(app.audio.paused, true);
+  assert.equal(app.player.error, "");
+  assert.match(app.player.status, /等待网络恢复/);
+  assert.equal(app.syncRequests.length, 0);
+
+  app.audio.error = null;
+  app.setOnline(true);
+  await setImmediate();
+
+  assert.deepEqual(app.syncRequests, [{
+    path: `/api/works/${firstTrack.workno}/sync-tracks?source=asmrone`,
+    method: "POST",
+  }]);
+  assert.equal(app.player.track.id, 55);
+  assert.equal(app.audio.src, "/api/stream/55");
+  assert.equal(app.audio.paused, false);
+});
+
+test("resuming after NotSupportedError or broken audio source reloads at the current position", async () => {
+  const app = createPlayer();
+  const segment = { ...secondTrack, source_track_id: 99, start_seconds: 300, end_seconds: 345, streamIsHLS: true };
+  await app.playQueueIndex(0, 12, { tracks: [segment], folderScope: "ASMR18" });
+  app.audio.loadMetadata();
+  app.audio.currentTime = 318;
+  app.audio.pause();
+  assert.equal(app.hls.instances, 1);
+
+  const originalPlay = app.audio.play.bind(app.audio);
+  let failOnce = true;
+  app.audio.play = async () => {
+    if (failOnce) {
+      failOnce = false;
+      const err = new Error("The element has no supported sources.");
+      err.name = "NotSupportedError";
+      throw err;
+    }
+    return originalPlay();
+  };
+
+  await app.clickAction("player-toggle");
+  assert.equal(app.notices.length, 0);
+  assert.equal(app.hls.instances, 2);
+  assert.equal(app.hls.config.startPosition, 318);
+  assert.equal(app.audio.paused, false);
+});
+
+test("HLS manifest load failure reloads via loadSource and media recovery resumes playback", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([{ ...firstTrack, streamIsHLS: true }], 0);
+  assert.equal(app.hls.loadSourceCalls, 1);
+
+  app.hls.emit("error", { fatal: true, type: "networkError", details: "manifestLoadError" });
+  assert.equal(app.hls.startLoadCalls, 0);
+  assert.equal(app.sleepSchedule.delay, 500);
+  app.expireSleepTimer();
+  assert.equal(app.hls.loadSourceCalls, 2);
+  assert.equal(app.player.error, "");
+
+  app.audio.pause();
+  app.hls.emit("manifestParsed", {});
+  assert.equal(app.audio.paused, false);
+
+  app.hls.emit("error", { fatal: true, type: "mediaError" });
+  assert.equal(app.hls.recoverMediaCalls, 1);
+  app.audio.pause();
+  app.hls.emit("mediaAttached", {});
+  assert.equal(app.audio.paused, false);
+});
+
+test("non-HLS audio error event flags player error so clicking play reloads cleanly", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([firstTrack], 0);
+  app.audio.loadMetadata();
+  app.audio.currentTime = 9;
+  app.audio.dispatchEvent(new Event("timeupdate"));
+  app.audio.error = { code: 4 };
+  app.audio.networkState = 3;
+  app.audio.dispatchEvent(new Event("error"));
+
+  assert.equal(app.player.playing, false);
+  assert.match(app.player.error, /音轨加载失败/);
+
+  app.audio.error = null;
+  app.audio.networkState = 1;
+  await app.clickAction("player-toggle");
+  assert.equal(app.notices.length, 0);
+  assert.equal(app.player.error, "");
+  assert.equal(app.audio.paused, false);
 });

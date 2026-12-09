@@ -37,7 +37,7 @@ func ContentTypeForExt(nameOrPath string) string {
 		return "audio/flac"
 	case ".mp3":
 		return "audio/mpeg"
-	case ".m4a":
+	case ".m4a", ".mp4":
 		return "audio/mp4"
 	case ".aac":
 		return "audio/aac"
@@ -45,6 +45,8 @@ func ContentTypeForExt(nameOrPath string) string {
 		return "audio/ogg"
 	case ".opus":
 		return "audio/ogg"
+	case ".webm", ".weba":
+		return "audio/webm"
 	default:
 		return "application/octet-stream"
 	}

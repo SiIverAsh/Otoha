@@ -67,9 +67,11 @@ func TestRangeStreaming206PartialContent(t *testing.T) {
 		"a.wav":  "audio/wav",
 		"a.flac": "audio/flac",
 		"a.m4a":  "audio/mp4",
+		"a.mp4":  "audio/mp4",
 		"a.opus": "audio/ogg",
 		"a.ogg":  "audio/ogg",
 		"a.mp3":  "audio/mpeg",
+		"a.webm": "audio/webm",
 	}
 	for name, wantMime := range mimeCases {
 		if got := ContentTypeForExt(name); got != wantMime {

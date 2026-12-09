@@ -18,7 +18,7 @@ const (
 	streamMaxIdleConnsPerHost   = 16
 	streamIdleConnTimeout       = 90 * time.Second
 	streamTLSHandshakeTimeout   = 10 * time.Second
-	streamResponseHeaderTimeout = 10 * time.Second
+	streamResponseHeaderTimeout = 15 * time.Second
 	streamHTTP2PingInterval     = 15 * time.Second
 	streamHTTP2PingTimeout      = 5 * time.Second
 	maxCachedTransports         = 4
@@ -80,6 +80,14 @@ func transportCacheKey(proxyURL string) string {
 		os.Getenv("https_proxy"),
 		os.Getenv("no_proxy"),
 	}, "\x00")
+}
+
+// PooledTransport returns a shared HTTP/2-capable transport configured for
+// proxyURL so online catalog, detail, subtitle, and media requests reuse one
+// connection pool instead of allocating a new transport per request.
+func PooledTransport(proxyURL string) (*http.Transport, error) {
+	_, tr, err := defaultTransports.get(proxyURL)
+	return tr, err
 }
 
 func (p *transportPool) get(proxyURL string) (string, *http.Transport, error) {

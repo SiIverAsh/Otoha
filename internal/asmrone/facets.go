@@ -35,8 +35,10 @@ func (c *Client) FetchFacetOptions(ctx context.Context, kind string) ([]FacetOpt
 	}
 
 	var lastErr error
-	for _, base := range c.opts.BaseURLs {
-		body, err := c.getRawJSON(ctx, strings.TrimRight(base, "/")+endpoint)
+	for _, base := range c.orderedMirrors() {
+		mirrorCtx, cancel := c.mirrorContext(ctx)
+		body, err := c.getRawJSON(mirrorCtx, base+endpoint)
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -46,6 +48,7 @@ func (c *Client) FetchFacetOptions(ctx context.Context, kind string) ([]FacetOpt
 		}
 		options, err := decodeFacetOptions(body, i18nKey(c.opts.Locale))
 		if err == nil {
+			c.recordMirrorSuccess(base)
 			return options, nil
 		}
 		lastErr = err

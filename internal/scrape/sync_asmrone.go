@@ -17,6 +17,7 @@ import (
 	"github.com/SiIverAsh/otoha/internal/db"
 	"github.com/SiIverAsh/otoha/internal/dlsite"
 	"github.com/SiIverAsh/otoha/internal/search"
+	"github.com/SiIverAsh/otoha/internal/stream"
 )
 
 // FieldCompleteness tracks non-empty field counts and coverage ratios across synced works.
@@ -179,12 +180,18 @@ func NewAsmrOneClient(cfg *config.Config) (*AsmrOneClient, error) {
 }
 
 func newAsmrOneSource(cfg *config.Config) (*asmrone.Client, error) {
+	tr, err := stream.PooledTransport(cfg.ScraperProxy)
+	if err != nil {
+		return nil, err
+	}
 	return asmrone.New(asmrone.Options{
-		BaseURLs:    cfg.AsmrOneBaseURLs,
-		Locale:      cfg.ScraperLocale,
-		UserAgent:   cfg.ScraperUserAgent,
-		ProxyURL:    cfg.ScraperProxy,
-		MinInterval: time.Duration(cfg.AsmrOneIntervalSec * float64(time.Second)),
+		BaseURLs:     cfg.AsmrOneBaseURLs,
+		Locale:       cfg.ScraperLocale,
+		UserAgent:    cfg.ScraperUserAgent,
+		ProxyURL:     cfg.ScraperProxy,
+		MinInterval:  time.Duration(cfg.AsmrOneIntervalSec * float64(time.Second)),
+		StickyMirror: true,
+		Transport:    tr,
 	})
 }
 

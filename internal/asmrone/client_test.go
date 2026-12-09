@@ -121,3 +121,72 @@ func TestMirrorFailover404ShortCircuitI18nAndAgeMapping(t *testing.T) {
 		t.Fatalf("404 must not query subsequent mirrors; m2Hits went %d -> %d", m2Before, m2Hits.Load())
 	}
 }
+
+func TestMirrorTimeoutFailoverAndStickyMirror(t *testing.T) {
+	var slowHits atomic.Int32
+	var fastHits atomic.Int32
+
+	slowMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowHits.Add(1)
+		<-r.Context().Done()
+	}))
+	defer slowMirror.Close()
+
+	fastMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fastHits.Add(1)
+		switch r.URL.Path {
+		case "/api/workInfo/RJ01000101":
+			_, _ = io.WriteString(w, `{"id":1000101,"title":"Fast Mirror Work","age_category_string":"general"}`)
+		case "/api/tracks/1000101":
+			_, _ = io.WriteString(w, `[{"type":"audio","title":"01.mp3","mediaStreamUrl":"https://media.example/01.mp3","duration":12.5}]`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fastMirror.Close()
+
+	mirrors := []string{slowMirror.URL, fastMirror.URL}
+	client1, err := New(Options{
+		BaseURLs:       mirrors,
+		MinInterval:    time.Millisecond,
+		RequestTimeout: 5 * time.Second,
+		MirrorTimeout:  60 * time.Millisecond,
+		StickyMirror:   true,
+	})
+	if err != nil {
+		t.Fatalf("New client1: %v", err)
+	}
+
+	start := time.Now()
+	meta, err := client1.Fetch(context.Background(), "RJ01000101")
+	if err != nil {
+		t.Fatalf("Fetch failover failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("per-mirror timeout did not cut over fast enough: %s", elapsed)
+	}
+	if meta.Title != "Fast Mirror Work" || slowHits.Load() != 1 || fastHits.Load() != 1 {
+		t.Fatalf("unexpected failover counts slow=%d fast=%d title=%q", slowHits.Load(), fastHits.Load(), meta.Title)
+	}
+
+	// A fresh per-request client with the same mirror list should prefer the
+	// sticky working mirror directly without hitting the slow mirror again.
+	client2, err := New(Options{
+		BaseURLs:       mirrors,
+		MinInterval:    time.Millisecond,
+		RequestTimeout: 5 * time.Second,
+		MirrorTimeout:  60 * time.Millisecond,
+		StickyMirror:   true,
+	})
+	if err != nil {
+		t.Fatalf("New client2: %v", err)
+	}
+	bundle, err := client2.FetchTracks(context.Background(), 1000101)
+	if err != nil {
+		t.Fatalf("FetchTracks via sticky mirror: %v", err)
+	}
+	if len(bundle.AudioTracks) != 1 || slowHits.Load() != 1 || fastHits.Load() != 2 {
+		t.Fatalf("expected sticky mirror hit without touching slow mirror: slow=%d fast=%d tracks=%d",
+			slowHits.Load(), fastHits.Load(), len(bundle.AudioTracks))
+	}
+}

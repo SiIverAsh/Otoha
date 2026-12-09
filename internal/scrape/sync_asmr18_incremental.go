@@ -15,7 +15,7 @@ import (
 // It stops each category after three consecutive pages with no new work.
 // Progress counts are cumulative across categories.
 func SyncNewASMR18Works(ctx context.Context, store *db.Store, index *search.Engine, cfg *config.Config, progress func(category string, p ASMR18Progress)) (ASMR18Progress, error) {
-	client, err := asmr18.New(cfg.Snapshot().ScraperProxy, asmr18.DefaultInterval)
+	client, err := newASMR18Client(cfg.Snapshot().ScraperProxy, asmr18.DefaultInterval)
 	if err != nil {
 		return ASMR18Progress{}, err
 	}

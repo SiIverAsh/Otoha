@@ -42,7 +42,7 @@ func NewTrackTitleEnricher(cfg *config.Config) (*TrackTitleEnricher, error) {
 	if err != nil {
 		return nil, err
 	}
-	media, err := asmr18.New(snap.ScraperProxy, asmr18.DefaultInterval)
+	media, err := newASMR18Client(snap.ScraperProxy, asmr18.DefaultInterval)
 	if err != nil {
 		return nil, err
 	}

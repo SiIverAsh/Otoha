@@ -68,7 +68,7 @@ func saveLiveAsmrOneWork(ctx context.Context, store *db.Store, client liveAsmrOn
 // LoadLiveASMR18Work retrieves one ASMR18 work page and saves its tracks for
 // the local player without probing or downloading its media.
 func LoadLiveASMR18Work(ctx context.Context, store *db.Store, index *search.Engine, cfg *config.Config, pageURL string) error {
-	client, err := asmr18.New(cfg.Snapshot().ScraperProxy, asmr18.DefaultInterval)
+	client, err := newASMR18Client(cfg.Snapshot().ScraperProxy, asmr18.DefaultInterval)
 	if err != nil {
 		return fmt.Errorf("%w: configure ASMR18: %w", ErrLiveWorkUnavailable, err)
 	}
