@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/http/httpproxy"
 	xproxy "golang.org/x/net/proxy"
 )
 
@@ -70,6 +71,19 @@ func BuildHTTPTransport(proxyStr string) (*http.Transport, error) {
 	}
 	proxyStr = strings.TrimSpace(proxyStr)
 	if proxyStr == "" {
+		envProxy := httpproxy.FromEnvironment()
+		if envProxy.HTTPProxy != "" || envProxy.HTTPSProxy != "" {
+			proxyForURL := envProxy.ProxyFunc()
+			tr.Proxy = func(request *http.Request) (*url.URL, error) {
+				return proxyForURL(request.URL)
+			}
+			return tr, nil
+		}
+		var err error
+		tr.Proxy, err = systemProxy()
+		if err != nil {
+			return nil, fmt.Errorf("configure system proxy: %w", err)
+		}
 		return tr, nil
 	}
 	u, err := url.Parse(proxyStr)

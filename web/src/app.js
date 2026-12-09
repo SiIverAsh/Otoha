@@ -70,6 +70,8 @@ const state = {
 };
 
 const SEEK_STEP_SECONDS = 5;
+const HLS_MAX_RECOVERIES = 2;
+const SEGMENT_ROLLOVER_TOLERANCE_SECONDS = 1.5;
 const audio = new Audio();
 let hlsPlayer = null;
 let pendingSeek = null;
@@ -77,7 +79,7 @@ let playerRequestId = 0;
 let trackStopPromise = null;
 let sleepTimer = null;
 let lastAudibleVolume = audio.volume;
-audio.preload = "metadata";
+audio.preload = "auto";
 
 let lastPlayTickMs = 0;
 let unsentListenedSec = 0;
@@ -353,7 +355,9 @@ audio.addEventListener("seeked", () => {
 
 audio.addEventListener("loadedmetadata", () => {
   if (pendingSeek !== null) {
-    audio.currentTime = pendingSeek;
+    if (Math.abs(audio.currentTime - pendingSeek) > 0.05) {
+      audio.currentTime = pendingSeek;
+    }
     pendingSeek = null;
   }
   state.player.currentTime = getTrackPosition();
@@ -469,6 +473,50 @@ function isHLSStream(track) {
   return track.streamIsHLS === true || /\.m3u8(?:$|[?#])/i.test(track.stream_url || "");
 }
 
+function buildHlsConfig(startPosition) {
+  return {
+    startPosition: startPosition > 0 ? startPosition : -1,
+    lowLatencyMode: false,
+    maxBufferLength: 90,
+    maxMaxBufferLength: 300,
+    backBufferLength: 90,
+    maxBufferHole: 0.5,
+    nudgeMaxRetry: 6,
+    manifestLoadPolicy: {
+      default: {
+        maxTimeToFirstByteMs: 20_000,
+        maxLoadTimeMs: 30_000,
+        timeoutRetry: { maxNumRetry: 4, retryDelayMs: 500, maxRetryDelayMs: 4000 },
+        errorRetry: { maxNumRetry: 4, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
+      },
+    },
+    playlistLoadPolicy: {
+      default: {
+        maxTimeToFirstByteMs: 20_000,
+        maxLoadTimeMs: 30_000,
+        timeoutRetry: { maxNumRetry: 4, retryDelayMs: 500, maxRetryDelayMs: 4000 },
+        errorRetry: { maxNumRetry: 4, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
+      },
+    },
+    fragLoadPolicy: {
+      default: {
+        maxTimeToFirstByteMs: 20_000,
+        maxLoadTimeMs: 120_000,
+        timeoutRetry: { maxNumRetry: 6, retryDelayMs: 500, maxRetryDelayMs: 4000 },
+        errorRetry: { maxNumRetry: 6, retryDelayMs: 500, maxRetryDelayMs: 8000 },
+      },
+    },
+  };
+}
+
+function canReusePlaybackSource(prevTrack, nextTrack) {
+  if (!prevTrack || !nextTrack || state.player.error) return false;
+  if (prevTrack.source_track_id == null || prevTrack.source_track_id !== nextTrack.source_track_id) {
+    return false;
+  }
+  return audio.readyState > 0 && Boolean(hlsPlayer || audio.src);
+}
+
 async function resetPlayer() {
   ++playerRequestId;
   await stopCurrentTrack();
@@ -500,13 +548,58 @@ async function playQueueIndex(idx, resumeSec = null, nextQueue = null) {
   const tr = tracks[idx];
   if (!tr) return;
   const requestId = ++playerRequestId;
+
+  const duration = tr.duration ?? 0;
+  let startAt = Math.max(0, resumeSec ?? tr.play_position ?? 0);
+  if (tr.start_seconds != null && duration > 0 && startAt >= duration) startAt = 0;
+  const mediaStart = startAt + (tr.start_seconds ?? 0);
+
+  if (canReusePlaybackSource(p.track, tr)) {
+    // Capture outgoing segment history synchronously before updating track state.
+    sendHeartbeat(false);
+    Object.assign(p, {
+      workno: tr.workno,
+      workTitle: tr.workTitle,
+      workVas: tr.workVas,
+      queue: tracks,
+      queueIndex: idx,
+      track: tr,
+      duration,
+      error: "",
+      cues: [],
+      activeSubtitle: "",
+    });
+    if (nextQueue) p.folderScope = nextQueue.folderScope;
+    const isContinuousRollover = !audio.paused && !audio.ended && resumeSec === 0 &&
+      audio.currentTime >= mediaStart &&
+      audio.currentTime - mediaStart < SEGMENT_ROLLOVER_TOLERANCE_SECONDS;
+    if (!isContinuousRollover) {
+      pendingSeek = null;
+      audio.currentTime = mediaStart;
+    }
+    p.currentTime = getTrackPosition();
+    const resolvedDuration = getTrackDuration();
+    if (resolvedDuration > 0) p.duration = resolvedDuration;
+    if (!audio.paused) lastPlayTickMs = performance.now();
+    audio.playbackRate = p.playbackRate;
+    loadSubtitles(tr.id, requestId);
+    render();
+    if (audio.paused) {
+      try {
+        await audio.play();
+      } catch (err) {
+        if (requestId !== playerRequestId || err.name === "AbortError" || err.name === "NotAllowedError" || p.error) return;
+        p.error = "音轨加载失败，请重试";
+        renderPlayerOnly();
+      }
+    }
+    return;
+  }
+
   await stopCurrentTrack();
   if (requestId !== playerRequestId) return;
 
   clearPlaybackSource();
-  const duration = tr.duration ?? 0;
-  let startAt = Math.max(0, resumeSec ?? tr.play_position ?? 0);
-  if (tr.start_seconds != null && duration > 0 && startAt >= duration) startAt = 0;
   Object.assign(p, {
     workno: tr.workno,
     workTitle: tr.workTitle,
@@ -521,7 +614,6 @@ async function playQueueIndex(idx, resumeSec = null, nextQueue = null) {
     activeSubtitle: "",
   });
   if (nextQueue) p.folderScope = nextQueue.folderScope;
-  const mediaStart = startAt + (tr.start_seconds ?? 0);
   pendingSeek = mediaStart > 0 ? mediaStart : null;
   const streamURL = `/api/stream/${tr.id}`;
   if (isHLSStream(tr) && !audio.canPlayType("application/vnd.apple.mpegurl")) {
@@ -530,15 +622,32 @@ async function playQueueIndex(idx, resumeSec = null, nextQueue = null) {
       render();
       return;
     }
-    hlsPlayer = new window.Hls();
+    hlsPlayer = new window.Hls(buildHlsConfig(mediaStart));
     hlsPlayer.loadSource(streamURL);
     hlsPlayer.attachMedia(audio);
+    let networkRecoveries = 0;
+    let mediaRecoveries = 0;
+    if (window.Hls.Events?.FRAG_BUFFERED) {
+      hlsPlayer.on(window.Hls.Events.FRAG_BUFFERED, () => {
+        if (requestId === playerRequestId) networkRecoveries = 0;
+      });
+    }
     hlsPlayer.on(window.Hls.Events.ERROR, (_event, data) => {
-      if (data.fatal && requestId === playerRequestId) {
-        audio.pause();
-        p.error = "播放源加载失败，请检查代理设置或重新采集该作品";
-        renderPlayerOnly();
+      if (!data.fatal || requestId !== playerRequestId) return;
+      const errorTypes = window.Hls.ErrorTypes;
+      if (data.type === errorTypes?.NETWORK_ERROR && networkRecoveries < HLS_MAX_RECOVERIES && typeof hlsPlayer?.startLoad === "function") {
+        networkRecoveries += 1;
+        hlsPlayer.startLoad();
+        return;
       }
+      if (data.type === errorTypes?.MEDIA_ERROR && mediaRecoveries < HLS_MAX_RECOVERIES && typeof hlsPlayer?.recoverMediaError === "function") {
+        mediaRecoveries += 1;
+        hlsPlayer.recoverMediaError();
+        return;
+      }
+      audio.pause();
+      p.error = "播放源加载失败，请检查代理设置或重新采集该作品";
+      renderPlayerOnly();
     });
   } else {
     audio.src = streamURL;

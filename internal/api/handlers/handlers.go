@@ -710,10 +710,14 @@ func (a *API) StreamTrack(w http.ResponseWriter, r *http.Request) {
 	}
 	if rt.IsRemote && rt.StreamURL != "" {
 		if rt.StorageKind == "asmr18" {
-			_ = stream.ProxyHLS(w, r, rt.StreamURL, a.Cfg.Snapshot().ScraperProxy)
+			if streamErr := stream.ProxyHLS(w, r, rt.StreamURL, a.Cfg.Snapshot().ScraperProxy); streamErr != nil && r.Context().Err() == nil {
+				slog.WarnContext(r.Context(), "HLS stream proxy failed", "track_id", trackID, "error", streamErr)
+			}
 			return
 		}
-		_ = stream.ProxyRemoteAudio(w, r, rt.StreamURL, rt.RelPath, a.Cfg.Snapshot().ScraperProxy)
+		if streamErr := stream.ProxyRemoteAudio(w, r, rt.StreamURL, rt.RelPath, a.Cfg.Snapshot().ScraperProxy); streamErr != nil && r.Context().Err() == nil {
+			slog.WarnContext(r.Context(), "remote audio stream proxy failed", "track_id", trackID, "error", streamErr)
+		}
 		return
 	}
 	_ = stream.ServeAudioFile(w, r, rt.AbsFilePath())

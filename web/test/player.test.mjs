@@ -94,15 +94,35 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
   const heartbeats = [];
   const subtitle = { textContent: "", hidden: true };
   const pendingSubtitles = new Map();
-  const hls = { source: null, destroyed: false };
+  const hls = {
+    source: null,
+    destroyed: false,
+    instances: 0,
+    config: null,
+    startLoadCalls: 0,
+    recoverMediaCalls: 0,
+    listeners: new Map(),
+    emit(event, data) {
+      for (const listener of this.listeners.get(event) ?? []) {
+        listener(event, data);
+      }
+    },
+  };
   let clickListener;
   let sleepSchedule;
 
   class FakeHls {
-    static Events = { ERROR: "error" };
+    static Events = { ERROR: "error", FRAG_BUFFERED: "fragBuffered" };
+    static ErrorTypes = { NETWORK_ERROR: "networkError", MEDIA_ERROR: "mediaError" };
 
     static isSupported() {
       return true;
+    }
+
+    constructor(config) {
+      hls.instances++;
+      hls.config = config;
+      hls.listeners = new Map();
     }
 
     loadSource(url) {
@@ -110,7 +130,20 @@ function createPlayer(workDetail, { elements = new Map(), preferences = new Map(
     }
 
     attachMedia() {}
-    on() {}
+
+    on(event, listener) {
+      const list = hls.listeners.get(event) ?? [];
+      list.push(listener);
+      hls.listeners.set(event, list);
+    }
+
+    startLoad() {
+      hls.startLoadCalls++;
+    }
+
+    recoverMediaError() {
+      hls.recoverMediaCalls++;
+    }
 
     destroy() {
       hls.destroyed = true;
@@ -671,4 +704,66 @@ test("a segment without an end timestamp advances when the media ends", async ()
   assert.equal(app.player.track.id, secondTrack.id);
   assert.equal(app.heartbeats.at(-1).position, 30);
   assert.equal(app.heartbeats.at(-1).track_duration, 30);
+});
+
+test("same-source HLS segments transition seamlessly without recreating Hls", async () => {
+  const app = createPlayer();
+  const segments = [
+    { ...firstTrack, source_track_id: 99, start_seconds: 0, end_seconds: 22, streamIsHLS: true },
+    { ...secondTrack, source_track_id: 99, start_seconds: 22, end_seconds: 67, streamIsHLS: true },
+    { ...secondTrack, id: 3, title: "第三话", source_track_id: 99, start_seconds: 67, end_seconds: 120, duration: 53, streamIsHLS: true },
+  ];
+  await app.playQueueIndex(0, null, { tracks: segments, folderScope: "ASMR18" });
+  assert.equal(app.audio.preload, "auto");
+  assert.equal(app.hls.instances, 1);
+  assert.equal(app.hls.config.lowLatencyMode, false);
+  assert.equal(app.hls.config.maxBufferLength, 90);
+  assert.equal(app.hls.config.backBufferLength, 90);
+
+  app.audio.loadMetadata();
+  app.audio.currentTime = 22.15;
+  app.audio.dispatchEvent(new Event("timeupdate"));
+  await setImmediate();
+
+  assert.equal(app.hls.instances, 1);
+  assert.equal(app.hls.destroyed, false);
+  assert.equal(app.audio.paused, false);
+  assert.equal(app.audio.currentTime, 22.15);
+  assert.equal(app.player.track.id, secondTrack.id);
+  assert.equal(app.heartbeats.at(-1).track_id, firstTrack.id);
+  assert.equal(app.heartbeats.at(-1).position, 22);
+
+  await app.playQueueIndex(2, 0);
+  assert.equal(app.hls.instances, 1);
+  assert.equal(app.hls.destroyed, false);
+  assert.equal(app.audio.currentTime, 67);
+  assert.equal(app.player.track.id, 3);
+});
+
+test("HLS starts directly at a segment offset and recovers from transient fatal errors", async () => {
+  const app = createPlayer();
+  const segment = { ...secondTrack, start_seconds: 300, end_seconds: 345, play_position: 10, streamIsHLS: true };
+  await app.playQueueIndex(0, null, { tracks: [segment], folderScope: "ASMR18" });
+  assert.equal(app.hls.config.startPosition, 310);
+
+  app.hls.emit("error", { fatal: true, type: "networkError" });
+  app.hls.emit("error", { fatal: true, type: "networkError" });
+  assert.equal(app.hls.startLoadCalls, 2);
+  assert.equal(app.player.error, "");
+  assert.equal(app.audio.paused, false);
+
+  app.hls.emit("fragBuffered", {});
+  app.hls.emit("error", { fatal: true, type: "networkError" });
+  app.hls.emit("error", { fatal: true, type: "networkError" });
+  assert.equal(app.hls.startLoadCalls, 4);
+  assert.equal(app.player.error, "");
+
+  app.hls.emit("error", { fatal: true, type: "mediaError" });
+  app.hls.emit("error", { fatal: true, type: "mediaError" });
+  assert.equal(app.hls.recoverMediaCalls, 2);
+  assert.equal(app.player.error, "");
+
+  app.hls.emit("error", { fatal: true, type: "networkError" });
+  assert.equal(app.audio.paused, true);
+  assert.match(app.player.error, /播放源加载失败/);
 });
