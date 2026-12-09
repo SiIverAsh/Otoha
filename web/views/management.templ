@@ -165,6 +165,7 @@ templ Settings(page SettingsPage) {
 						<button class="primary" type="button" data-action="sync-sources-incremental">一键增量同步</button>
 					</div>
 					<p class="settings-note">只同步 ASMR.one 和 ASMR18 的新作品与音轨。</p>
+					<p class="settings-note" id="source-sync-summary" role="status" hidden></p>
 				</div>
 			}
 			@settingsStorage(page.Storages)

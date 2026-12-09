@@ -15,25 +15,60 @@ import (
 func (tm *TaskManager) TriggerIncrementalSync() bool {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	if tm.state.Running || tm.cancelFn != nil {
+	return tm.startIncrementalSyncLocked(time.Now())
+}
+
+func (tm *TaskManager) startIncrementalSyncLocked(now time.Time) bool {
+	if tm.sourceSyncStopping || tm.state.Running || tm.cancelFn != nil {
 		return false
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	now := time.Now().Unix()
+	done := make(chan struct{})
 	tm.cancelFn = cancel
+	tm.sourceSyncDone = done
+	tm.sourceSync.LastAttemptAt = now.Unix()
+	tm.saveSourceSyncStatusLocked()
 	tm.state = TaskSnapshot{
 		Running:   true,
 		Phase:     "syncing_sources",
 		Message:   "正在检查 ASMR.one 和 ASMR18 的新作品…",
-		StartedAt: now,
-		UpdatedAt: now,
+		StartedAt: now.Unix(),
+		UpdatedAt: now.Unix(),
 	}
 	go func() {
+		defer close(done)
 		defer cancel()
 		tm.runIncrementalSync(ctx)
 	}()
 	return true
+}
+
+// StopIncrementalSync prevents new checks and waits for the current sync to stop.
+func (tm *TaskManager) StopIncrementalSync(ctx context.Context) error {
+	tm.mu.Lock()
+	tm.sourceSyncStopping = true
+	done := tm.sourceSyncDone
+	if tm.state.Phase == "syncing_sources" {
+		tm.cancelFn()
+	}
+	tm.mu.Unlock()
+
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (tm *TaskManager) saveSourceSyncStatusLocked() {
+	if err := tm.sourceSync.save(tm.cfg.Snapshot().DataDir); err != nil {
+		slog.Warn("could not persist source sync status", "error", err)
+	}
 }
 
 type sourceSyncProgress struct {
@@ -108,7 +143,11 @@ func (tm *TaskManager) runIncrementalSync(ctx context.Context) {
 		}
 	}
 	asmr18Works := asmr18Result.Inserted + asmr18Result.Merged
+	finishedAt := time.Now().Unix()
 	tm.publish(func(s *TaskSnapshot) {
+		tm.sourceSync.AsmrOne.record(finishedAt, asmrOneResult.Imported, asmrOneResult.Tracks, asmrOneErr)
+		tm.sourceSync.ASMR18.record(finishedAt, asmr18Works, asmr18Result.Tracks, asmr18Err)
+		tm.saveSourceSyncStatusLocked()
 		tm.cancelFn = nil
 		s.Running = false
 		s.Phase = phase

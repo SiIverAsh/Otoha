@@ -11,8 +11,9 @@ import (
 	"github.com/SiIverAsh/otoha/internal/search"
 )
 
-// SyncNewASMR18Works scans the ASMR18 catalog and imports tracks only for new
-// source bindings. Progress counts include all categories scanned so far.
+// SyncNewASMR18Works imports tracks for newly discovered ASMR18 works.
+// It stops each category after three consecutive pages with no new work.
+// Progress counts are cumulative across categories.
 func SyncNewASMR18Works(ctx context.Context, store *db.Store, index *search.Engine, cfg *config.Config, progress func(category string, p ASMR18Progress)) (ASMR18Progress, error) {
 	client, err := asmr18.New(cfg.Snapshot().ScraperProxy, asmr18.DefaultInterval)
 	if err != nil {

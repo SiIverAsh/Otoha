@@ -11,7 +11,10 @@ import (
 	"github.com/SiIverAsh/otoha/internal/search"
 )
 
-const asmrOneIncrementalPageSize = 100
+const (
+	asmrOneIncrementalPageSize = 100
+	incrementalNoNewPageLimit  = 3
+)
 
 // AsmrOneIncrementalProgress reports catalog pages and imported audio tracks.
 type AsmrOneIncrementalProgress struct {
@@ -22,8 +25,8 @@ type AsmrOneIncrementalProgress struct {
 	Failures    int
 }
 
-// SyncNewAsmrOneWorks discovers new ASMR.one sources without fetching existing
-// works' tracks or changing the catalog sync checkpoint.
+// SyncNewAsmrOneWorks imports new ASMR.one sources from the latest catalog
+// pages and stops after three consecutive pages without a discovery.
 func SyncNewAsmrOneWorks(ctx context.Context, store *db.Store, index *search.Engine, cfg *config.Config, progress func(AsmrOneIncrementalProgress)) (AsmrOneIncrementalProgress, error) {
 	snapshot := cfg.Snapshot()
 	source, err := newAsmrOneSource(&snapshot)
@@ -44,13 +47,14 @@ func syncNewAsmrOneWorks(ctx context.Context, store *db.Store, index *search.Eng
 		bound[workno] = true
 	}
 	attemptedIDs := make(map[int]bool)
+	discoveredWorknos := make(map[string]struct{})
 	trackFailures := make(map[string]error)
+	pagesWithoutNew := 0
 	for page := 1; ; page++ {
 		if err := ctx.Err(); err != nil {
 			return progress, err
 		}
-		// Stable ID order covers backfilled works past already-imported pages.
-		works, pagination, err := source.FetchWorksPage(ctx, page, asmrOneIncrementalPageSize, "id", "asc", false)
+		works, pagination, err := source.FetchWorksPage(ctx, page, asmrOneIncrementalPageSize, "create_date", "desc", false)
 		if err != nil {
 			return progress, fmt.Errorf("fetch ASMR.one catalog page %d: %w", page, err)
 		}
@@ -63,6 +67,7 @@ func syncNewAsmrOneWorks(ctx context.Context, store *db.Store, index *search.Eng
 			progress.TotalPages = (pagination.TotalCount-1)/pageSize + 1
 		}
 		var existing []string
+		foundNewWork := false
 		for _, work := range works {
 			if err := ctx.Err(); err != nil {
 				return progress, err
@@ -70,6 +75,10 @@ func syncNewAsmrOneWorks(ctx context.Context, store *db.Store, index *search.Eng
 			if bound[work.Workno] {
 				existing = append(existing, work.Workno)
 				continue
+			}
+			if _, discovered := discoveredWorknos[work.Workno]; !discovered {
+				discoveredWorknos[work.Workno] = struct{}{}
+				foundNewWork = true
 			}
 			if work.AsmrOneID <= 0 {
 				trackFailures[work.Workno] = errors.New("catalog entry has no source ID")
@@ -122,7 +131,13 @@ func syncNewAsmrOneWorks(ctx context.Context, store *db.Store, index *search.Eng
 		if notify != nil {
 			notify(progress)
 		}
-		if len(works) == 0 || (progress.TotalPages > 0 && page >= progress.TotalPages) {
+		if foundNewWork {
+			pagesWithoutNew = 0
+		} else {
+			pagesWithoutNew++
+		}
+		atEnd := len(works) == 0 || (progress.TotalPages > 0 && page >= progress.TotalPages)
+		if atEnd || pagesWithoutNew >= incrementalNoNewPageLimit {
 			break
 		}
 	}

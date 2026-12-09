@@ -1585,6 +1585,26 @@ function applyTheme() {
 function syncTaskIndicator() {
   const status = document.querySelector('[data-action="show-task-status"]');
   if (status) status.hidden = !state.task.running && state.task.phase !== "error";
+
+  const summary = document.getElementById("source-sync-summary");
+  if (!summary) return;
+  const results = state.task.source_sync;
+  summary.hidden = !results?.last_attempt_at;
+  if (summary.hidden) return;
+
+  const outcomes = { done: "成功", error: "失败", cancelled: "已取消" };
+  const sources = [
+    ["ASMR.one", results.asmrone],
+    ["ASMR18", results.asmr18],
+  ];
+  const message = sources.map(([name, result]) => {
+    if (!result?.outcome) return `${name} 等待首次同步结果`;
+    const lastSuccess = result.last_success_at
+      ? `上次成功 ${fmtTimeAgo(result.last_success_at)}`
+      : "尚未成功";
+    return `${name} ${outcomes[result.outcome]} · 新增 ${result.works} 部 / ${result.tracks} 条音轨 · ${lastSuccess}`;
+  }).join("。");
+  if (summary.textContent !== message) summary.textContent = message;
 }
 
 function syncPage() {

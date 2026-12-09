@@ -83,6 +83,57 @@ func TestNewASMR18SyncSkipsBindingsAndFindsNewWorksOnLaterPages(t *testing.T) {
 	}
 }
 
+func TestNewASMR18SyncStopsAfterThreeConsecutivePagesWithoutNewWorks(t *testing.T) {
+	ctx := t.Context()
+	store := asmr18TestStore(t)
+	const known = "rj000001"
+	const added = "rj000002"
+	const unavailable = "rj000003"
+	knownURL := "https://asmr18.fans/allages/" + known + "/"
+	knownWork := fakeASMR18Work(knownURL)
+	knownTracks := []db.RemoteTrackInput{{RelPath: "known.m3u8", StreamURL: knownWork.Tracks[0].URL}}
+	if _, err := store.SaveASMR18Work(ctx, &knownWork.Metadata, knownURL, knownTracks); err != nil {
+		t.Fatal(err)
+	}
+
+	pages := map[string][]string{
+		"allages": {known, known, known},
+		"boys":    {known, known, added, known, known, known},
+		"girls":   {known, known, unavailable, unavailable, known, known},
+	}
+	visited := make(map[string]int)
+	missingURL := "https://asmr18.fans/girls/" + unavailable + "/"
+	failure := &asmr18.HTTPError{StatusCode: http.StatusNotFound}
+	fake := &fakeASMR18Source{
+		list: func(_ context.Context, category string, page int) ([]string, bool, error) {
+			categoryPages := pages[category]
+			if page > len(categoryPages) {
+				t.Fatalf("requested %s page %d after three pages without new works", category, page)
+			}
+			visited[category]++
+			return []string{"https://asmr18.fans/" + category + "/" + categoryPages[page-1] + "/"}, true, nil
+		},
+		fetch: func(_ context.Context, url string, _ asmr18.FetchOptions) (*asmr18.Work, error) {
+			if url == missingURL {
+				return nil, failure
+			}
+			return fakeASMR18Work(url), nil
+		},
+	}
+	progress, err := syncNewASMR18Works(ctx, store, nil, fake, nil)
+	if !errors.Is(err, failure) || progress.Inserted != 1 || progress.Failures != 1 {
+		t.Fatalf("unexpected result: %+v, %v", progress, err)
+	}
+	for category, categoryPages := range pages {
+		if visited[category] != len(categoryPages) {
+			t.Errorf("%s: visited %d pages, want %d", category, visited[category], len(categoryPages))
+		}
+	}
+	if !slices.Equal(fake.calls, []string{"https://asmr18.fans/boys/" + added + "/", missingURL}) {
+		t.Fatalf("unexpected detail requests: %v", fake.calls)
+	}
+}
+
 func TestNewASMR18SyncContinuesAfterOrdinaryFailuresButStopsOnRestriction(t *testing.T) {
 	cases := []struct {
 		name     string

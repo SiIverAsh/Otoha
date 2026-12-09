@@ -24,7 +24,7 @@ type incrementalAsmrOneSource struct {
 
 func (s *incrementalAsmrOneSource) FetchWorksPage(_ context.Context, page, pageSize int, order, sortDirection string, subtitleOnly bool) ([]*dlsite.Metadata, asmrone.PaginationInfo, error) {
 	s.pageCalls = append(s.pageCalls, page)
-	if pageSize != asmrOneIncrementalPageSize || order != "id" || sortDirection != "asc" || subtitleOnly {
+	if pageSize != asmrOneIncrementalPageSize || order != "create_date" || sortDirection != "desc" || subtitleOnly {
 		return nil, asmrone.PaginationInfo{}, errors.New("unexpected catalog order or filters")
 	}
 	if page > len(s.pages) {
@@ -122,6 +122,60 @@ func TestSyncNewAsmrOneWorksSkipsBindingsAndFindsLaterWorks(t *testing.T) {
 	if err != nil || progress.Imported != 0 || len(source.trackCalls) != 0 {
 		t.Fatalf("second sync requested tracks: %+v, %v, %v", progress, err, source.trackCalls)
 	}
+}
+
+func TestSyncNewAsmrOneWorksStopsAfterThreePagesWithoutDiscoveries(t *testing.T) {
+	t.Run("three known pages", func(t *testing.T) {
+		ctx := t.Context()
+		store, index := openIncrementalAsmrOneStore(t)
+		known := incrementalAsmrOneWork(1)
+		if err := store.SaveMetadata(ctx, known, "", true); err != nil {
+			t.Fatal(err)
+		}
+		source := &incrementalAsmrOneSource{
+			pages: [][]*dlsite.Metadata{
+				{known}, {known}, {known}, {incrementalAsmrOneWork(2)},
+			},
+			pagination: asmrone.PaginationInfo{PageSize: 1, TotalCount: 4},
+			tracks:     incrementalAsmrOneTracks,
+		}
+		progress, err := syncNewAsmrOneWorks(ctx, store, index, source, nil)
+		if err != nil || progress.CurrentPage != 3 || progress.Imported != 0 {
+			t.Fatalf("unexpected incremental result: %+v, %v", progress, err)
+		}
+		if !slices.Equal(source.pageCalls, []int{1, 2, 3}) || len(source.trackCalls) != 0 {
+			t.Fatalf("unexpected catalog page or track requests: %v, %v", source.pageCalls, source.trackCalls)
+		}
+	})
+
+	t.Run("unavailable discovery resets the count once", func(t *testing.T) {
+		ctx := t.Context()
+		store, index := openIncrementalAsmrOneStore(t)
+		known := incrementalAsmrOneWork(1)
+		if err := store.SaveMetadata(ctx, known, "", true); err != nil {
+			t.Fatal(err)
+		}
+		unavailable := incrementalAsmrOneWork(2)
+		alternate := incrementalAsmrOneWork(2)
+		alternate.AsmrOneID = 3
+		source := &incrementalAsmrOneSource{
+			pages: [][]*dlsite.Metadata{
+				{known}, {known}, {unavailable}, {unavailable}, {alternate}, {known},
+				{incrementalAsmrOneWork(4)},
+			},
+			pagination: asmrone.PaginationInfo{PageSize: 1, TotalCount: 7},
+			tracks: func(_ int) (*asmrone.TracksBundle, error) {
+				return nil, dlsite.ErrWorkNotFound
+			},
+		}
+		progress, err := syncNewAsmrOneWorks(ctx, store, index, source, nil)
+		if !errors.Is(err, dlsite.ErrWorkNotFound) || progress.CurrentPage != 6 || progress.Failures != 1 {
+			t.Fatalf("unexpected incremental result: %+v, %v", progress, err)
+		}
+		if !slices.Equal(source.pageCalls, []int{1, 2, 3, 4, 5, 6}) || !slices.Equal(source.trackCalls, []int{2, 3}) {
+			t.Fatalf("unexpected catalog page or track requests: %v, %v", source.pageCalls, source.trackCalls)
+		}
+	})
 }
 
 func TestSyncNewAsmrOneWorksRollsBackWhenAudioWriteFails(t *testing.T) {

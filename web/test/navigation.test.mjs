@@ -13,7 +13,8 @@ const navigationScript = new Script(`${librarySource}\n${source}
   render = recordRender;
   notify = onNotification;
   ({ state, syncSidebarPresentation, captureDrawerInputs, restoreDrawerInputs,
-    renderFavoritesTab, renderPlayerHTML, setLibraryUser, syncPage, connectTaskSSE });
+    renderFavoritesTab, renderPlayerHTML, setLibraryUser, syncPage, connectTaskSSE,
+    syncTaskIndicator });
 `, { filename: "web/src/app.js" });
 
 function loadNavigation({
@@ -518,6 +519,24 @@ test("a completed sync refreshes the active catalog using the same filters", asy
 
   assert.deepEqual(navigation.fragmentRequests.map(({ path }) => path), ["/" + search]);
   assert.equal(navigation.posts.length, 0);
+});
+
+test("source sync summary shows both outcomes and their own last successes", () => {
+  const summary = { hidden: true, textContent: "" };
+  const elements = new Map([["source-sync-summary", summary]]);
+  const navigation = loadNavigation({ elements });
+  navigation.syncTaskIndicator();
+  assert.equal(summary.hidden, true);
+
+  navigation.state.task.source_sync = {
+    last_attempt_at: 100,
+    asmrone: { outcome: "done", last_success_at: 101, works: 2, tracks: 5 },
+    asmr18: { outcome: "error", works: 0, tracks: 0 },
+  };
+  navigation.syncTaskIndicator();
+  assert.equal(summary.hidden, false);
+  assert.match(summary.textContent, /ASMR\.one 成功 · 新增 2 部 \/ 5 条音轨 · 上次成功/);
+  assert.match(summary.textContent, /ASMR18 失败 · 新增 0 部 \/ 0 条音轨 · 尚未成功/);
 });
 
 test("a late tag save cannot replace a newly opened drawer", async () => {

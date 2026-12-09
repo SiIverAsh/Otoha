@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -23,7 +24,7 @@ import (
 type TaskSnapshot struct {
 	ASMR18Preview *asmr18.Work                  `json:"asmr18_preview,omitempty"`
 	Running       bool                          `json:"running"`
-	Phase         string                        `json:"phase"` // "idle" | "scanning" | "scraping" | "syncing_asmrone" | "done" | "cancelled" | "error"
+	Phase         string                        `json:"phase"`
 	Message       string                        `json:"message"`
 	WorksScanned  int                           `json:"works_scanned"`
 	TracksScanned int                           `json:"tracks_scanned"`
@@ -32,28 +33,37 @@ type TaskSnapshot struct {
 	CurrentWorkno string                        `json:"current_workno,omitempty"`
 	Skipped       []scanner.SkippedPath         `json:"skipped,omitempty"`
 	AsmrSync      *scrape.AsmrOneSyncCheckpoint `json:"asmr_sync,omitempty"`
+	SourceSync    *sourceSyncStatus             `json:"source_sync,omitempty"`
 	StartedAt     int64                         `json:"started_at,omitempty"`
 	UpdatedAt     int64                         `json:"updated_at"`
 }
 
 // TaskManager coordinates background library scan, DLsite metadata scraping, and SSE broadcasting.
 type TaskManager struct {
-	mu          sync.Mutex
-	store       *db.Store
-	search      *search.Engine
-	cfg         *config.Config
-	logger      *log.Logger
-	state       TaskSnapshot
-	cancelFn    context.CancelFunc
-	subscribers map[chan TaskSnapshot]struct{}
+	mu                 sync.Mutex
+	store              *db.Store
+	search             *search.Engine
+	cfg                *config.Config
+	logger             *log.Logger
+	state              TaskSnapshot
+	cancelFn           context.CancelFunc
+	sourceSync         sourceSyncStatus
+	sourceSyncDone     chan struct{}
+	sourceSyncStopping bool
+	subscribers        map[chan TaskSnapshot]struct{}
 }
 
 func NewTaskManager(store *db.Store, searchEng *search.Engine, cfg *config.Config, logger *log.Logger) *TaskManager {
+	sourceSync, err := loadSourceSyncStatus(cfg.Snapshot().DataDir)
+	if err != nil {
+		slog.Warn("could not read source sync status", "error", err)
+	}
 	return &TaskManager{
-		store:  store,
-		search: searchEng,
-		cfg:    cfg,
-		logger: logger,
+		store:      store,
+		search:     searchEng,
+		cfg:        cfg,
+		logger:     logger,
+		sourceSync: sourceSync,
 		state: TaskSnapshot{
 			Phase:     "idle",
 			Message:   "就绪",
@@ -66,9 +76,17 @@ func NewTaskManager(store *db.Store, searchEng *search.Engine, cfg *config.Confi
 func (tm *TaskManager) Snapshot() TaskSnapshot {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	cp := tm.state
-	cp.Skipped = append([]scanner.SkippedPath(nil), tm.state.Skipped...)
-	return cp
+	return tm.snapshotLocked()
+}
+
+func (tm *TaskManager) snapshotLocked() TaskSnapshot {
+	snapshot := tm.state
+	snapshot.Skipped = append([]scanner.SkippedPath(nil), tm.state.Skipped...)
+	if tm.sourceSync.LastAttemptAt != 0 {
+		status := tm.sourceSync
+		snapshot.SourceSync = &status
+	}
+	return snapshot
 }
 
 func (tm *TaskManager) SnapshotJSON() any {
@@ -86,8 +104,7 @@ func (tm *TaskManager) publish(mut func(*TaskSnapshot)) {
 	tm.mu.Lock()
 	mut(&tm.state)
 	tm.state.UpdatedAt = time.Now().Unix()
-	snap := tm.state
-	snap.Skipped = append([]scanner.SkippedPath(nil), tm.state.Skipped...)
+	snap := tm.snapshotLocked()
 	subs := make([]chan TaskSnapshot, 0, len(tm.subscribers))
 	for ch := range tm.subscribers {
 		subs = append(subs, ch)
@@ -358,7 +375,7 @@ func (tm *TaskManager) ServeSSE(w http.ResponseWriter, r *http.Request) {
 	ch := make(chan TaskSnapshot, 16)
 	tm.mu.Lock()
 	tm.subscribers[ch] = struct{}{}
-	initial := tm.state
+	initial := tm.snapshotLocked()
 	tm.mu.Unlock()
 
 	defer func() {

@@ -253,14 +253,7 @@ func syncASMR18(ctx context.Context, store *db.Store, index *search.Engine, clie
 					if opts.DryRun {
 						p.Preview = w
 					}
-					inputs := make([]db.RemoteTrackInput, 0, len(w.Tracks))
-					for i, tr := range w.Tracks {
-						in := db.RemoteTrackInput{Title: tr.Title, RelPath: "ASMR18/" + tr.Key + ".m3u8", StreamURL: tr.URL, Ord: i + 1, Duration: tr.Duration}
-						for _, ch := range tr.Chapters {
-							in.Chapters = append(in.Chapters, db.Chapter{Title: ch.Title, Start: ch.Start})
-						}
-						inputs = append(inputs, in)
-					}
+					inputs := asmr18TrackInputs(w.Tracks)
 					saved := true
 					if !opts.DryRun {
 						var inserted bool
@@ -331,6 +324,7 @@ func syncASMR18(ctx context.Context, store *db.Store, index *search.Engine, clie
 		if page == 0 {
 			page = 1
 		}
+		noNewPages := 0
 		for n := 0; opts.MaxPages == 0 || n < opts.MaxPages; n++ {
 			if err := ctx.Err(); err != nil {
 				return p, err
@@ -343,10 +337,16 @@ func syncASMR18(ctx context.Context, store *db.Store, index *search.Engine, clie
 			if len(links) == 0 {
 				return p, fmt.Errorf("ASMR18 page %d has no work links; check site layout", p.CurrentPage)
 			}
+			submittedBefore := submitted
 			if err := processBatch(links); err != nil {
 				return p, err
 			}
-			if !next || (opts.MaxWorks > 0 && submitted >= opts.MaxWorks) {
+			if opts.onlyNew && submitted == submittedBefore {
+				noNewPages++
+			} else {
+				noNewPages = 0
+			}
+			if !next || (opts.MaxWorks > 0 && submitted >= opts.MaxWorks) || noNewPages >= incrementalNoNewPageLimit {
 				break
 			}
 		}

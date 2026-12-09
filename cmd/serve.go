@@ -92,6 +92,7 @@ func runServe(args []string) error {
 		taskMgr.Cancel()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return srv.Shutdown(shutCtx)
+		syncErr := taskMgr.StopIncrementalSync(shutCtx)
+		return errors.Join(syncErr, srv.Shutdown(shutCtx))
 	}
 }
