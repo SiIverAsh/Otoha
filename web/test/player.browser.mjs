@@ -20,6 +20,7 @@ function installPlayerDoubles() {
     }
 
     async play() {
+      window.Audio.active = this;
       this.paused = false;
       this.readyState = 1;
       for (const name of ["loadedmetadata", "play", "playing"]) {
@@ -43,6 +44,58 @@ function installPlayerDoubles() {
       },
     },
   });
+}
+
+async function checkPlaybackNavigation(page, base) {
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.goto(base + "/?source=all&age=general#mock-player");
+  await page.locator("#filter-age-trigger").click();
+  await page.getByRole("option", { name: "仅 R18" }).click();
+  await page.getByRole("button", { name: "查看 切页测试" }).click();
+  const drawer = page.locator('.drawer[data-workno="RJ200099"]');
+  await drawer.locator('[data-action="play-track"]').first().click();
+  const player = page.locator("#player-bar");
+  await player.locator('.player-play[aria-label="暂停"]').waitFor();
+  await page.evaluate(() => {
+    const audio = window.Audio.active;
+    audio.currentTime = 17;
+    audio.dispatchEvent(new Event("timeupdate"));
+  });
+  for (const tab of ["favorites", "calendar", "works"]) {
+    await page.locator(`[data-nav-tab="${tab}"]`).click();
+    const state = page.locator(`[data-page-tab="${tab}"]`);
+    await state.waitFor({ state: "attached" });
+    assert.deepEqual(
+      {
+        age: new URLSearchParams(
+          await state.getAttribute("data-browse-query"),
+        ).get("age"),
+        playing: await page.evaluate(
+          () => window.Audio.active?.paused === false,
+        ),
+        visible: await player.isVisible(),
+        elapsed: await player.locator("#player-elapsed").textContent(),
+      },
+      { age: "r18", playing: true, visible: true, elapsed: "00:17" },
+      tab,
+    );
+    assert.ok(await player.locator('[data-action="player-next"]').isEnabled());
+    if (tab === "favorites") {
+      await page.setViewportSize({ width: 390, height: 844 });
+    }
+    if (tab === "calendar") {
+      await page
+        .getByRole("combobox", { name: "日历分级" })
+        .selectOption("general");
+    }
+  }
+  await player.locator(".player-work-details").click();
+  await drawer.locator("[data-playing-marker]:visible").waitFor();
+  await drawer.locator('[data-action="close-drawer"]').click();
+  await page.locator("#filter-age-trigger").click();
+  await page.getByRole("option", { name: "全年龄", exact: true }).click();
+  await player.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => window.Audio.active.paused), true);
 }
 
 /** Check account preferences, resume, captions and private mode on the phone layout. */
@@ -166,4 +219,5 @@ export async function checkPlayer(page, base) {
   assert.equal(await panel.locator("#player-repeat").inputValue(), "one");
   for (const [pattern, callback] of mocks)
     await page.unroute(pattern, callback);
+  await checkPlaybackNavigation(page, base);
 }

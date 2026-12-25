@@ -113,10 +113,15 @@ function loadNavigation({
       stream.onmessage({ data: JSON.stringify(snapshot) });
     },
     clickOn,
+    navigationPath(elt, path) {
+      const detail = { elt, path };
+      documentListeners.get("htmx:configRequest")({ detail });
+      return detail.path;
+    },
     catalogParameters(control, parameters) {
       documentListeners.get("htmx:configRequest")({
         detail: {
-          elt: { id: "catalog-filters" },
+          elt: { id: "catalog-filters", dataset: {} },
           triggeringEvent: { target: { name: control } },
           parameters,
         },
@@ -130,6 +135,25 @@ function loadNavigation({
     },
   };
 }
+
+test("persistent navigation uses the current rating and source instead of the initial URL", () => {
+  const navigation = loadNavigation();
+  const query = "?age=r18&source=asmr18&category=girls";
+  for (const path of ["/", "/favorites", "/calendar"]) {
+    const link = {
+      dataset: { navPath: path },
+      getAttribute: (name) => name === "href" ? path + query : null,
+    };
+    assert.equal(navigation.navigationPath(link, path + "?age=general"), path + query);
+  }
+  assert.equal(navigation.navigationPath({ dataset: {} }, "/ui/works/RJ100001"), "/ui/works/RJ100001");
+});
+
+test("browsing from empty favorites keeps current playback filters", () => {
+  const navigation = loadNavigation();
+  navigation.state.browseQuery = "?age=r18&source=all";
+  assert.match(navigation.renderFavoritesTab(), /href="\/\?age=r18&amp;source=all"/);
+});
 
 test("online catalog requests retain compatible filters when changing scope", () => {
   const navigation = loadNavigation();

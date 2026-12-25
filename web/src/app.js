@@ -2118,7 +2118,7 @@ function renderFavoritesTab() {
       return heading + renderEmptyState("heart", "当前分级下没有收藏", "可以在个人偏好中更改分级设置。");
     }
     return heading + renderEmptyState("heart", "还没有收藏", "点击作品卡片或播放器上的心形图标即可收藏。",
-      '<a class="primary button-link" href="/" hx-boost="true" hx-target="#page-content" hx-swap="innerHTML">浏览作品</a>');
+      `<a class="primary button-link" href="/${esc(state.browseQuery)}" hx-boost="true" hx-target="#page-content" hx-swap="innerHTML">浏览作品</a>`);
   }
   const search = `<form id="favorite-filter" class="local-filter">
     <input type="search" name="keyword" aria-label="筛选收藏" value="${esc(filter)}"
@@ -2886,6 +2886,12 @@ function afterDrawerSwap(target) {
 }
 
 document.addEventListener("htmx:configRequest", ({ detail }) => {
+  // HTMX captures boosted links at startup. The persistent sidebar's
+  // href changes with the catalog, including the active playback rating.
+  if (detail.elt.dataset.navPath) {
+    detail.path = detail.elt.getAttribute("href");
+    return;
+  }
   if (detail.elt.id !== "catalog-filters") return;
   const control = detail.triggeringEvent?.target?.name;
   const { parameters } = detail;

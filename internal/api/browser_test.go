@@ -65,6 +65,19 @@ func TestBrowserWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	storage, err := store.UpsertStorage(ctx, "local", "Test", t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	duration := 90.0
+	tracks := []db.ScannedTrackInput{
+		{RelPath: "first.wav", Duration: &duration, Ord: 1},
+		{RelPath: "second.wav", Duration: &duration, Ord: 2},
+	}
+	if err := store.UpsertScannedWork(ctx, storage.ID, "RJ200099", "切页测试", "RJ200099",
+		dlsite.AgeR18, "", tracks); err != nil {
+		t.Fatal(err)
+	}
 	server := httptest.NewServer(NewRouter(Dependencies{Store: store, Search: engine, Cfg: cfg, Version: "1.0.0"}))
 	defer server.Close()
 	command := exec.CommandContext(ctx, "node", "../../web/test/workspace.browser.mjs", server.URL)
