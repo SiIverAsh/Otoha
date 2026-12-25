@@ -21,7 +21,7 @@ import (
 
 const (
 	loginFormMaxBytes = 4096
-	webHistoryLimit   = 80
+	webHistoryLimit   = 30
 )
 
 // WebLoginResult carries the login status and the form values needed for rendering.
@@ -65,7 +65,7 @@ func SafeWebNext(candidate string) string {
 		return "/"
 	}
 	switch parsed.Path {
-	case "/", "/people", "/tags", "/favorites", "/playlists", "/history", "/settings":
+	case "/", "/people", "/tags", "/calendar", "/favorites", "/playlists", "/history", "/settings":
 		query := parsed.Query()
 		query.Del("token")
 		return (&url.URL{Path: parsed.Path, RawQuery: query.Encode()}).RequestURI()
@@ -88,8 +88,20 @@ func (a *API) ManagementPage(r *http.Request, tab string) (templ.Component, erro
 
 func (a *API) webHistory(r *http.Request) (templ.Component, error) {
 	user := UserFromContext(r.Context())
-	ageMode := a.effectiveAgeMode(r)
-	entries, _, err := a.History.ListHistory(r.Context(), user.ID, ageMode, 1, webHistoryLimit)
+	query := a.CatalogQuery(r)
+	ageMode := query.Options.AgeMode
+	values := r.URL.Query()
+	opts := history.PageOptions{
+		Page: query.Options.Page, PageSize: webHistoryLimit, Grouping: history.ByWork,
+		LocalFilter: strings.TrimSpace(values.Get("local_filter")),
+	}
+	if values.Get("history_view") == "sessions" {
+		opts.Grouping = history.BySession
+	}
+	if order := values.Get("release_order"); order == "asc" || order == "desc" {
+		opts.ReleaseOrder = order
+	}
+	entries, total, err := a.History.HistoryPage(r.Context(), user.ID, ageMode, opts)
 	if err != nil {
 		return nil, fmt.Errorf("list history entries: %w", err)
 	}
@@ -107,32 +119,58 @@ func (a *API) webHistory(r *http.Request) (templ.Component, error) {
 			zone = location
 		}
 	}
-	activity, err := a.History.ListeningActivity(r.Context(), user.ID, ageMode, time.Now().In(zone), r.URL.Query().Get("day"))
+	activity, err := a.History.ListeningActivity(r.Context(), user.ID, ageMode, time.Now().In(zone), values.Get("day"))
 	if err != nil {
 		return nil, fmt.Errorf("read listening activity: %w", err)
 	}
-	return views.History(a.CatalogQuery(r), rows, activity), nil
+	activity.Week, err = a.History.WeeklyRanking(r.Context(), user.ID, ageMode, activity.Today, values.Get("week"))
+	if err != nil {
+		return nil, fmt.Errorf("read weekly listening: %w", err)
+	}
+	activity.LifetimeSeconds, err = a.History.TotalListening(r.Context(), user.ID, ageMode)
+	if err != nil {
+		return nil, fmt.Errorf("read total listening: %w", err)
+	}
+	pages := views.HistoryPages{
+		Count: 1 + (total-1)/webHistoryLimit, Order: opts.ReleaseOrder,
+		Sessions: opts.Grouping == history.BySession, Day: activity.SelectedDay, LocalFilter: opts.LocalFilter,
+	}
+	if values.Has("week") {
+		pages.Week = activity.Week.Start.Format(time.DateOnly)
+	}
+	query.Options.Page = min(query.Options.Page, pages.Count)
+	return views.History(query, rows, activity, pages), nil
 }
 
 // DeleteWebHistory deletes the requested history and renders the refreshed list.
 func (a *API) DeleteWebHistory(w http.ResponseWriter, r *http.Request) {
 	user := UserFromContext(r.Context())
 	ctx := r.Context()
+	query, parseErr := url.ParseQuery(r.URL.RawQuery)
+	if parseErr != nil {
+		http.Error(w, "无效的历史清理参数", http.StatusBadRequest)
+		return
+	}
 	var err error
-	if value := r.PathValue("id"); value != "" {
+	value := r.PathValue("id")
+	scope, explicitScope := query["delete_scope"]
+	if explicitScope && (value == "" || len(scope) != 1 || scope[0] != "work") {
+		http.Error(w, "无效的历史清理范围", http.StatusBadRequest)
+		return
+	}
+	if value != "" {
 		id, parseErr := strconv.ParseInt(value, 10, 64)
 		if parseErr != nil || id <= 0 {
 			http.Error(w, "无效的收听记录编号", http.StatusBadRequest)
 			return
 		}
-		err = a.History.DeleteEntry(ctx, user.ID, id)
+		if explicitScope {
+			err = a.History.DeleteWorkHistory(ctx, user.ID, id)
+		} else {
+			err = a.History.DeleteEntry(ctx, user.ID, id)
+		}
 	} else {
 		var options history.ClearOptions
-		query, parseErr := url.ParseQuery(r.URL.RawQuery)
-		if parseErr != nil {
-			http.Error(w, "无效的历史清理参数", http.StatusBadRequest)
-			return
-		}
 		if values, ok := query["days"]; ok {
 			if len(values) != 1 {
 				http.Error(w, "无效的历史清理天数", http.StatusBadRequest)

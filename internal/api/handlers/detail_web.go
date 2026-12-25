@@ -12,6 +12,7 @@ import (
 	"github.com/SiIverAsh/otoha/internal/asmr18"
 	"github.com/SiIverAsh/otoha/internal/db"
 	"github.com/SiIverAsh/otoha/internal/dlsite"
+	"github.com/SiIverAsh/otoha/internal/history"
 	"github.com/SiIverAsh/otoha/internal/scrape"
 	"github.com/SiIverAsh/otoha/web/views"
 )
@@ -132,16 +133,27 @@ func (a *API) WorkDrawer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if mode := r.URL.Query().Get("age"); mode != "" && !catalogAgeVisible(mode, detail.AgeCategory) {
+		http.Error(w, "此作品不在当前分级范围内", http.StatusForbidden)
+		return
+	}
 	if ref.Source == db.ASMR18Source && ref.Category == "" {
 		pageURL, parseErr := asmr18.PageURL(detail.ASMR18SourceURL)
 		if parseErr == nil {
 			ref.Category = strings.Split(strings.TrimPrefix(pageURL, asmr18.BaseURL+"/"), "/")[0]
 		}
 	}
+	resume, err := history.PlaybackForWork(r.Context(), a.Store, UserFromContext(r.Context()).ID, detail.Workno, ref.Source)
+	if err != nil {
+		slog.Error("read work playback position", "workno", detail.Workno, "error", err)
+		http.Error(w, "无法加载作品续听进度", http.StatusInternalServerError)
+		return
+	}
 	payload, err := json.Marshal(struct {
 		*db.WorkDetail
 		drawerSource
-	}{WorkDetail: detail, drawerSource: ref})
+		Resume *db.HistoryEntry `json:"resume,omitempty"`
+	}{WorkDetail: detail, drawerSource: ref, Resume: resume})
 	if err != nil {
 		slog.Error("encode work drawer playback data", "workno", detail.Workno, "error", err)
 		http.Error(w, "无法加载作品详情", http.StatusInternalServerError)

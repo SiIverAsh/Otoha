@@ -13,6 +13,8 @@ type Shell struct {
 	User              *db.User
 	AuthEnabled       bool
 	HeartbeatInterval int
+	MirrorHost string
+	Version string
 }
 
 type navigationItem struct {
@@ -25,6 +27,7 @@ type navigationItem struct {
 func navigationItems() []navigationItem {
 	return []navigationItem{
 		{tab: "works", path: "/", glyph: "compass", label: "发现作品"},
+		{tab: "calendar", path: "/calendar", glyph: "calendar", label: "发售日历"},
 		{tab: "favorites", path: "/favorites", glyph: "heart", label: "我的收藏"},
 		{tab: "playlists", path: "/playlists", glyph: "list-music", label: "播放列表"},
 		{tab: "people", path: "/people", glyph: "users", label: "声优 / 社团"},
@@ -44,6 +47,9 @@ templ Document(content templ.Component) {
 			<meta name="htmx-config" content={ `{"historyCacheSize":0,"allowEval":false,"allowScriptTags":false}` }/>
 			<title>Otoha · 音葉</title>
 			<link rel="stylesheet" href="/assets/styles.css"/>
+			<link rel="stylesheet" href="/assets/calendar.css"/>
+			<link rel="stylesheet" href="/assets/detail.css"/>
+			<link rel="stylesheet" href="/assets/player.css"/>
 			<script src="/assets/vendor/htmx-2.0.11.min.js" defer></script>
 			<script src="/assets/vendor/hls-1.6.13.min.js" defer></script>
 			<script type="module" src="/assets/app.js"></script>
@@ -86,6 +92,8 @@ templ pageState(shell Shell) {
 	<span
 		hidden
 		data-page-tab={ shell.Tab }
+		data-mirror-host={ shell.MirrorHost }
+		data-version={ shell.Version }
 		data-home-url={ shell.Query.BrowseURL("/") }
 		data-browse-query={ shell.Query.BrowseURL("") }
 		data-view={ shell.Query.View }
@@ -197,37 +205,6 @@ templ topbar(shell Shell, fragment bool) {
 			<div id="search-suggestions" class="search-suggestions" role="listbox" aria-label="匹配作品" hidden></div>
 		</form>
 		<div class="topbar-actions">
-			if sortOptions := shell.Query.SortOptions(); shell.Tab == "works" && len(sortOptions) > 0 {
-				<form id="sort-form" action="/" method="get" hx-get="/" hx-trigger="change" hx-target="#page-content" hx-swap="innerHTML" hx-push-url="true">
-					@CatalogHiddenFields(shell.Query, "sort_by", "page")
-					<select id="filter-sort" name="sort_by" aria-label="作品排序">
-						for _, option := range sortOptions {
-							<option value={ option.Value } selected?={ shell.Query.Options.SortBy == option.Value }>{ option.Label }</option>
-						}
-					</select>
-					<noscript><button type="submit">应用排序</button></noscript>
-				</form>
-				<a
-					href={ templ.URL(shell.Query.ReverseSort().URL("/")) }
-					class="button-link icon-button sort-direction"
-					hx-boost="true"
-					hx-target="#page-content"
-					hx-swap="innerHTML"
-					if shell.Query.Options.SortDesc {
-						aria-label="切换为升序"
-						title="当前为降序"
-					} else {
-						aria-label="切换为降序"
-						title="当前为升序"
-					}
-				>
-					if shell.Query.Options.SortDesc {
-						@Icon("sort")
-					} else {
-						@Icon("chevron-up")
-					}
-				</a>
-			}
 			<button type="button" class="icon-button active" data-action="show-task-status" aria-label="查看后台任务" title="查看后台任务" hidden>
 				@Icon("timer")
 			</button>
@@ -236,6 +213,29 @@ templ topbar(shell Shell, fragment bool) {
 			</button>
 		</div>
 	</header>
+}
+
+// ReleaseCalendar mounts the calendar inside the persistent workspace.
+templ ReleaseCalendar() {
+	<div id="release-calendar">
+		<div class="page-heading">
+			<div>
+				<h1>发售日历</h1>
+				<span class="page-count" data-calendar-today></span>
+			</div>
+			<label class="calendar-age">
+				分级
+				<select data-calendar-select="age" aria-label="日历分级">
+					for _, option := range catalogAgeOptions() {
+						<option value={ option.Value }>{ option.Label }</option>
+					}
+				</select>
+			</label>
+		</div>
+		<div id="calendar-content">
+			<noscript>请启用 JavaScript 查看发售日历。</noscript>
+		</div>
+	</div>
 }
 
 // BrowserLibrary provides a mount point for the existing localStorage collection.

@@ -240,6 +240,9 @@ func (c *Client) getWorkInfo(ctx context.Context, base, wno string) (*workInfoRe
 	if strings.TrimSpace(out.Title) == "" && out.ID == 0 {
 		return nil, dlsite.ErrWorkNotFound
 	}
+	if id := dlsite.NormalizeWorkno(out.SourceID); id != "" && id != wno {
+		return nil, fmt.Errorf("asmrone: received %s instead of %s", id, wno)
+	}
 	return &out, nil
 }
 

@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	catalogPageSize    = 40
+	catalogPageSize    = 30
 	catalogPageLimit   = 200
 	catalogRecentLimit = 8
 )
@@ -50,10 +50,28 @@ func (a *API) CatalogQuery(r *http.Request) views.CatalogQuery {
 	}
 	if query.Online() {
 		query.Options.StorageID = 0
+		if id := strings.TrimSpace(values.Get("series")); id != "" {
+			query.SeriesID = id
+			query.SeriesName = strings.TrimSpace(values.Get("series_name"))
+			query.SeriesSection = values.Get("series_section")
+			query.Options.SortBy = "release_date"
+		}
+		if opts.Tag != "" {
+			for _, tag := range values["extra_tag"] {
+				if tag != "" && tag != opts.Tag && !slices.Contains(query.ExtraTags, tag) {
+					query.ExtraTags = append(query.ExtraTags, tag)
+				}
+			}
+		}
 		query.FacetLabel = values.Get("facet_label") == "1"
 	}
 	if query.Options.Source == db.ASMR18Source {
-		query.Category = asmr18CatalogCategory(opts.AgeMode, values.Get("category"))
+		// A series archive can span multiple categories. Retain all
+		// permitted categories until the user narrows the selection.
+		category := values.Get("category")
+		if query.SeriesID == "" || category != "" || (opts.AgeMode != "all" && opts.AgeMode != "r18") {
+			query.Category = asmr18CatalogCategory(opts.AgeMode, category)
+		}
 		query.Options.SubtitleOnly = false
 	}
 	if query.Options.Source == db.ASMRoneSource && query.Online() {
@@ -82,7 +100,7 @@ func (a *API) CatalogPage(r *http.Request, tab string) (templ.Component, error) 
 			page.OnlineError = true
 			return views.Catalog(page), nil
 		}
-		if err := a.loadOnlineCatalogPage(ctx, cfg, &page); err != nil {
+		if err := a.catalogPage(r, cfg, &page); err != nil {
 			return nil, err
 		}
 		return views.Catalog(page), nil

@@ -16,11 +16,15 @@ import (
 
 // CatalogQuery is the state shared by catalog routes and controls.
 type CatalogQuery struct {
-	Query      string
-	View       string
-	Category   string
-	FacetLabel bool
-	Options    db.ListWorksOptions
+	Query         string
+	View          string
+	Category      string
+	SeriesID      string
+	SeriesName    string
+	SeriesSection string
+	FacetLabel    bool
+	ExtraTags     []string
+	Options       db.ListWorksOptions
 }
 
 // Online reports whether the controls describe a live source page.
@@ -35,7 +39,7 @@ func (query CatalogQuery) HasFilters() bool {
 
 func (query CatalogQuery) hasWorkFilters() bool {
 	opts := query.Options
-	return query.Query != "" ||
+	return query.Query != "" || query.SeriesID != "" ||
 		opts.Circle != "" || opts.VA != "" || opts.Tag != "" ||
 		opts.Progress != "" || opts.SubtitleOnly || opts.StorageID > 0
 }
@@ -63,6 +67,14 @@ func (query CatalogQuery) Values() url.Values {
 	}
 	if opts.Source == db.ASMR18Source && query.Category != "" {
 		values.Set("category", query.Category)
+	}
+	if query.SeriesID != "" {
+		values.Set("series", query.SeriesID)
+		values.Set("series_name", query.SeriesName)
+		values.Set("series_section", query.SeriesSection)
+	}
+	if len(query.ExtraTags) > 0 {
+		values["extra_tag"] = query.ExtraTags
 	}
 	if query.FacetLabel {
 		values.Set("facet_label", "1")
@@ -97,7 +109,9 @@ func (query CatalogQuery) Reset() CatalogQuery {
 	opts.SubtitleOnly = false
 	opts.StorageID = 0
 	query.Category = ""
+	query.SeriesID, query.SeriesName, query.SeriesSection = "", "", ""
 	query.FacetLabel = false
+	query.ExtraTags = nil
 	return query
 }
 
@@ -179,6 +193,9 @@ func (query CatalogQuery) SortOptions() []CatalogOption {
 	if query.Options.Source == db.ASMR18Source {
 		return nil
 	}
+	if query.SeriesID != "" {
+		return []CatalogOption{{Value: "release_date", Label: "发售日期"}}
+	}
 	return []CatalogOption{
 		{Value: "release_date", Label: "发售日期"},
 		{Value: "created_at", Label: "源站收录时间"},
@@ -195,7 +212,10 @@ func (query CatalogQuery) sourceLabel() string {
 }
 
 func (query CatalogQuery) categoryOptions() []CatalogOption {
-	options := make([]CatalogOption, 0, 3)
+	options := make([]CatalogOption, 0, 4)
+	if query.SeriesID != "" && (query.Options.AgeMode == "r18" || query.Options.AgeMode == "all") {
+		options = append(options, CatalogOption{Value: "", Label: "全部分类"})
+	}
 	if query.Options.AgeMode != "r18" {
 		options = append(options, CatalogOption{Value: "allages", Label: "全年龄"})
 	}
@@ -212,7 +232,7 @@ func IsCatalogSort(value string) bool {
 
 func catalogAgeOptions() []CatalogOption {
 	return []CatalogOption{
-		{Value: "general", Label: "仅全年龄 (SFW)"},
+		{Value: "general", Label: "全年龄"},
 		{Value: "sfw_unrated", Label: "全年龄 + 未分级"},
 		{Value: "r15", Label: "R15 及以下"},
 		{Value: "r18", Label: "仅 R18"},
@@ -274,6 +294,7 @@ type CatalogData struct {
 	OnlineHasNext     bool
 	OnlinePageCount   int
 	OnlineError       bool
+	FailedWorks       []string
 	FacetsUnavailable bool
 }
 
@@ -318,7 +339,14 @@ func catalogLiveAttributes(query CatalogQuery, work db.Work) templ.Attributes {
 	if !query.Online() {
 		return nil
 	}
-	attributes := templ.Attributes{"data-live-source": string(query.Options.Source)}
+	attributes := templ.Attributes{
+		"data-live-source":  string(query.Options.Source),
+		"data-age-category": strconv.Itoa(work.AgeCategory),
+	}
+	if work.SeriesID != "" && work.SeriesName != "" {
+		attributes["data-series"] = work.SeriesID
+		attributes["data-series-name"] = work.SeriesName
+	}
 	if query.Options.Source == db.ASMR18Source {
 		if category := OnlineWorkCategory(work); category != "" {
 			attributes["data-live-category"] = category
@@ -382,6 +410,7 @@ type favoriteWork struct {
 	Workno         string   `json:"workno"`
 	Title          string   `json:"title"`
 	CircleName     string   `json:"circle_name"`
+	SeriesName     string   `json:"series_name,omitempty"`
 	AgeCategory    int      `json:"age_category"`
 	ASMRoneID      int      `json:"asmrone_id,omitempty"`
 	SourceURL      string   `json:"source_url,omitempty"`
@@ -409,7 +438,7 @@ func favoriteWorkJSON(work db.Work, source db.WorkSource) (string, error) {
 		category = OnlineWorkCategory(work)
 	}
 	return templ.JSONString(favoriteWork{
-		Workno: work.Workno, Title: work.Title, CircleName: work.CircleName,
+		Workno: work.Workno, Title: work.Title, CircleName: work.CircleName, SeriesName: work.SeriesName,
 		AgeCategory: work.AgeCategory, ASMRoneID: work.AsmrOneID,
 		SourceURL: work.SourceURL, OriginalWorkno: work.OriginalWorkno,
 		VAs: work.VAs, Tags: work.Tags, HasSubtitle: work.HasSubtitle,

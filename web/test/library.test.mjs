@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 import {
   closePlaylistPicker,
+  enrichSavedWork,
   getFavorites,
   getPlaylist,
   handleLibraryAction,
@@ -9,9 +10,11 @@ import {
   isFavorite,
   isLibraryPersistent,
   refreshLibrary,
+  refreshMissingRatings,
   renderPlaylists,
   setLibraryUser,
   showPlaylistPicker,
+  showWorkPicker,
   syncPlaylistForms,
   syncPlaylistPicker,
   toggleFavorite,
@@ -336,6 +339,135 @@ test("retains another tab's saved updates when editing the collection", () => {
   assert.deepEqual(getFavorites(), []);
 });
 
+test("legacy ratings are fetched in unique batches and apply only to missing fields", async () => {
+  const key = "otoha.library.v1.101";
+  const tracks = Array.from({ length: 501 }, (_, index) => ({
+    id: index + 1, workno: "RJ" + (100000 + index),
+  }));
+  const existing = {
+    favorites: [{ ...work, workno: tracks[0].workno }, { ...work, age_category: 0 }],
+    playlists: [{ id: "list", name: "List", works: [
+      { ...work, workno: tracks[1].workno },
+      { ...work, workno: tracks[0].workno, age_category: 3 },
+    ], tracks }],
+  };
+  storage.set(key, JSON.stringify(existing));
+  refreshLibrary(key);
+  const sizes = [];
+  const updated = await refreshMissingRatings(async (path, { method, body }) => {
+    assert.equal(path, "/api/personal/ratings");
+    assert.equal(method, "POST");
+    sizes.push(body.length);
+    assert.ok(!body.includes(work.workno));
+    const ratings = Object.fromEntries(body.map((number) => [number, 1]));
+    delete ratings[tracks.at(-1).workno];
+    return ratings;
+  });
+  assert.equal(updated, true);
+  assert.deepEqual(sizes, [500, 1]);
+  assert.equal(getPlaylist("list", "general").tracks.length, 500);
+  assert.equal(getPlaylist("list").tracks.at(-1).age_category, undefined);
+  assert.deepEqual(getFavorites().map((item) => item.age_category), [1, 0]);
+  assert.deepEqual(getPlaylist("list").works.map((item) => item.age_category), [1, 3]);
+  assert.equal(await refreshMissingRatings(async () => ({})), false);
+});
+
+test("late rating replies cannot overwrite concurrent edits or another account", async () => {
+  toggleFavorite(work);
+  const key = "otoha.library.v1.101";
+  assert.equal(await refreshMissingRatings(async () => {
+    storage.set(key, JSON.stringify({ favorites: [{ ...work, age_category: 3 }], playlists: [] }));
+    return { [work.workno]: 1 };
+  }), false);
+  assert.equal(savedLibrary(101).favorites[0].age_category, 3);
+  setLibraryUser({ id: 102 });
+  toggleFavorite(work);
+  assert.equal(await refreshMissingRatings(async () => {
+    setLibraryUser({ id: 104 });
+    toggleFavorite(work);
+    return { [work.workno]: 1 };
+  }), false);
+  assert.equal(getFavorites()[0].age_category, undefined);
+  assert.equal(savedLibrary(102).favorites[0].age_category, undefined);
+});
+
+test("bad or failed rating lookups leave legacy records unchanged", async () => {
+  toggleFavorite(work);
+  const saved = savedLibrary(101);
+  await assert.rejects(refreshMissingRatings(async () => ({ [work.workno]: "1" })), /分级/);
+  await assert.rejects(refreshMissingRatings(async () => { throw new Error("offline"); }), /offline/);
+  assert.deepEqual(savedLibrary(101), saved);
+});
+
+test("playlist release sorting leaves manual order intact and explains hidden entries", () => {
+  const works = [
+    { ...work, title: "Undated", age_category: 1 },
+    { ...work, workno: "RJ000004", title: "Hidden", age_category: 3 },
+    { ...work, workno: "RJ000005", title: "Earlier", age_category: 1, release_date: "2025-01-02" },
+    { ...work, workno: "RJ000006", title: "Later", age_category: 1, release_date: "2025-07-01" },
+  ];
+  const key = "otoha.library.v1.101";
+  storage.set(key, JSON.stringify({ playlists: [{ id: "list", name: "List", works, tracks: [firstTrack] }] }));
+  refreshLibrary(key);
+  const render = (age) => renderPlaylists(String, () => "", age);
+  const ordered = () => render("general").match(/Earlier|Later|Undated/g);
+  assert.equal(action("playlist-order", { order: "desc" }), true);
+  assert.deepEqual(ordered(), ["Later", "Earlier", "Undated"]);
+  assert.doesNotMatch(render("general"), /playlist-move-work|Hidden/);
+  assert.match(render("general"), /按分级隐藏 1 部 · 1 首/);
+  assert.match(render("general"), /分级设置/);
+  assert.doesNotMatch(render("all"), /按分级隐藏/);
+  assert.doesNotMatch(render("r18"), /Undated|Earlier|Later/);
+  action("playlist-order", { order: "asc" });
+  assert.deepEqual(ordered(), ["Earlier", "Later", "Undated"]);
+  action("playlist-order", { order: "manual" });
+  assert.deepEqual(ordered(), ["Undated", "Earlier", "Later"]);
+  assert.match(render("general"), /playlist-move-work/);
+  assert.deepEqual(getPlaylist("list").works.map((item) => item.workno), works.map((item) => item.workno));
+});
+
+test("hidden-only playlists do not suggest the list is empty", () => {
+  showWorkPicker({ ...work, age_category: 3 });
+  submit("create-and-add", "List");
+  const html = renderPlaylists(String, () => "", "general");
+  assert.match(html, /按分级隐藏 1 部/);
+  assert.doesNotMatch(html, /列表为空|雨声|RJ123456/);
+});
+
+test("work picker toggles multiple lists without changing favorites or saved tracks", (context) => {
+  context.after(() => closePlaylistPicker());
+  toggleFavorite(work);
+  showPlaylistPicker(firstTrack);
+  submit("create-and-add", "Morning");
+  submit("create", "Night");
+  const [morning, night] = savedLibrary(101).playlists;
+  const { region, render } = pickerFixture();
+  showWorkPicker(work);
+  render();
+  const dialog = region.firstElementChild;
+  dialog.input.focus();
+  for (const playlistId of [morning.id, night.id, morning.id]) {
+    assert.equal(action("playlist-toggle-work", { playlistId }), true);
+    render();
+    assert.equal(region.firstElementChild, dialog);
+  }
+  assert.equal(dialog.innerHTML.match(/aria-pressed="true"/g).length, 1);
+  assert.equal(getPlaylist(morning.id).tracks.length, 1);
+  assert.equal(getPlaylist(morning.id).works.length, 0);
+  assert.equal(getPlaylist(night.id).works[0].workno, work.workno);
+  assert.equal(isFavorite(work.workno), true);
+});
+
+test("playlist names reject trimmed case-insensitive duplicates on create and rename", () => {
+  assert.equal(submit("create", "Late"), true);
+  assert.equal(submit("create", "  late  "), false);
+  assert.equal(submit("create", "Day"), true);
+  const { id } = savedLibrary(101).playlists[1];
+  action("playlist-rename", { playlistId: id });
+  assert.equal(submit("rename", "LATE"), false);
+  assert.equal(submit("rename", "day"), true);
+});
+
 test("keeps unsaved changes in memory when storage is blocked", () => {
   globalThis.localStorage.setItem = () => {
     throw new DOMException("Storage quota reached", "QuotaExceededError");
@@ -353,4 +485,19 @@ test("keeps unsaved changes in memory when storage is blocked", () => {
   assert.equal(isFavorite(work.workno), false);
   setLibraryUser({ id: 103 });
   assert.equal(isFavorite(work.workno), true);
+});
+
+test("detail metadata enriches matching saved works without switching sources or leaking streams", () => {
+  const card = { workno: work.workno, title: "Rain", live_source: "asmr18", live_category: "allages" };
+  toggleFavorite(card);
+  toggleFavorite({ workno: "RJ000007", title: "Second" });
+  assert.equal(enrichSavedWork({ ...work, live_source: "asmrone" }), false);
+  const detail = { ...card, ...work, release_date: "2026-12-01", tracks: [firstTrack] };
+  assert.equal(enrichSavedWork(detail), true);
+  assert.equal(enrichSavedWork(detail), false);
+  const saved = savedLibrary(101).favorites;
+  assert.equal(saved[1].title, "Rain");
+  assert.deepEqual(saved[1].tags, work.tags);
+  assert.equal(saved[1].release_date, "2026-12-01");
+  assert.doesNotMatch(JSON.stringify(saved), /signature|tracks/);
 });

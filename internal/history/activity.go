@@ -23,6 +23,8 @@ type Activity struct {
 	TotalSeconds    float64
 	SelectedDay     string
 	Works           []ActivityWork
+	Week            WeeklyListening
+	LifetimeSeconds float64
 }
 
 // ListeningActivity sums measured listening time using the calendar of now's location.

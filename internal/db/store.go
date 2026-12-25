@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1469,6 +1470,31 @@ func (s *Store) UpdateTrackDuration(ctx context.Context, trackID int64, duration
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE track SET duration = ? WHERE id = ? AND (duration IS NULL OR duration <= 0)`, duration, trackID)
 	return err
+}
+
+// WorkRatings looks up known age categories in one query for a batch of works.
+func (s *Store) WorkRatings(ctx context.Context, worknos []string) (map[string]int, error) {
+	encoded, err := json.Marshal(worknos)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT workno, COALESCE(age_category, 0) FROM work
+		WHERE workno IN (SELECT value FROM json_each(?))`, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	ratings := make(map[string]int, len(worknos))
+	for rows.Next() {
+		var workno string
+		var age int
+		if err := rows.Scan(&workno, &age); err != nil {
+			return nil, err
+		}
+		ratings[workno] = age
+	}
+	return ratings, rows.Err()
 }
 
 // ListWorkProgress returns the user's local progress for the requested works.

@@ -1,0 +1,364 @@
+.player-bar,
+.player-dock,
+.queue-drawer {
+  background: var(--panel);
+  box-shadow: none;
+}
+
+.queue-scrim {
+  background: #0005;
+}
+
+.player-tools,
+.queue-preferences {
+  gap: 4px;
+}
+
+.player-bar .player-collapse {
+  background: transparent;
+  border-color: transparent;
+}
+
+.player-private {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.player-timer-menu {
+  max-height: calc(100dvh - var(--player-clearance) - 26px);
+  overflow-y: auto;
+}
+
+.player-shell .subtitle-line {
+  pointer-events: auto;
+  max-height: min(35dvh, 12em);
+  overflow-y: auto;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  font-size: clamp(14px, 1.2vw, 18px);
+  line-height: 1.6;
+}
+
+.player-shell .subtitle-line:active {
+  cursor: grabbing;
+}
+
+.player-shell .subtitle-line[hidden],
+.player-shell .caption-in-pip {
+  display: none;
+}
+
+.player-panels,
+.player-subtitle-tools,
+.player-meta-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.player-panels {
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+
+.player-panels button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  color: var(--muted);
+  background: transparent;
+}
+
+.player-panels [aria-pressed="true"] {
+  border-color: var(--text);
+  color: var(--text);
+  font-weight: 650;
+}
+
+#player-settings [aria-pressed="true"],
+.queue-preferences [aria-pressed="true"],
+.player-subtitle-tools [aria-pressed="true"] {
+  color: var(--on-accent);
+  background: var(--accent);
+}
+
+#player-settings {
+  display: grid;
+  gap: 8px;
+  padding: 14px 0;
+}
+
+.player-subtitle-tools {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  padding-block: 4px 10px;
+  background: var(--panel);
+}
+
+.queue-items {
+  min-height: 90px;
+  margin-bottom: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  overscroll-behavior: contain;
+}
+
+.player-line {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: baseline;
+  gap: 12px;
+  padding: 9px 8px;
+  text-align: left;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+  white-space: pre-wrap;
+}
+
+.player-line[aria-current] {
+  color: var(--text);
+  background: var(--accent-dim);
+}
+
+.player-line time {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.player-now {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 12px 6px;
+  overflow-wrap: anywhere;
+}
+
+.player-now :is(h3, p) {
+  text-align: center;
+}
+
+.player-now p,
+.player-now dt {
+  color: var(--muted);
+}
+
+.player-now dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 16px;
+  justify-self: stretch;
+  padding-block: 12px;
+  border-block: 1px solid var(--border);
+}
+
+.player-meta-links {
+  justify-content: center;
+}
+
+.player-meta-links button {
+  padding: 3px 7px;
+  font-size: 12px;
+}
+
+.player-record {
+  display: grid;
+  place-items: center;
+  width: clamp(110px, 24dvh, 212px);
+  aspect-ratio: 1;
+  padding: 0;
+  border-radius: 50%;
+  background: repeating-radial-gradient(#0a0a0a 0 2px, #222 3px, #111 4px);
+}
+
+.player-record img {
+  width: 66%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .player-record .spinning {
+    animation: player-record-turn 18s linear infinite;
+  }
+
+  .player-bar .player-track-title span {
+    display: inline-block;
+  }
+
+  .player-bar .player-track-title.is-overflowing span {
+    animation: player-title-scroll var(--duration) ease-in-out infinite
+      alternate;
+  }
+}
+
+@keyframes player-title-scroll {
+  0%,
+  15% {
+    transform: translateX(0);
+  }
+  85%,
+  100% {
+    transform: translateX(var(--offset));
+  }
+}
+
+@keyframes player-record-turn {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+#player-meter {
+  width: 144px;
+  height: 8px;
+  background: var(--border);
+  mask: repeating-linear-gradient(to right, #000 0 6px, transparent 6px 8px);
+}
+
+#player-meter::before {
+  content: "";
+  display: block;
+  height: 100%;
+  background: var(--text);
+  transform-origin: left;
+  transform: scaleX(var(--level, 0));
+  transition: transform 50ms linear;
+}
+
+#player-preview {
+  border: 0;
+  margin: auto;
+  max-width: 94vw;
+  max-height: 94dvh;
+  background: transparent;
+}
+
+#player-preview::backdrop {
+  background: #000c;
+}
+
+#player-preview button {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-out;
+}
+
+#player-preview img {
+  display: block;
+  max-width: 94vw;
+  max-height: 94dvh;
+}
+
+.player-resume {
+  display: grid;
+  width: 100%;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: center;
+  padding: 14px;
+  margin-bottom: 16px;
+  text-align: left;
+  background: var(--panel);
+}
+
+.player-resume img {
+  border-radius: 5px;
+  object-fit: cover;
+}
+
+.player-resume strong,
+.player-resume small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#resume-work .player-resume {
+  margin-block: 12px;
+}
+
+.player-bar:has(.player-play:disabled)
+  :is(
+    .player-seek-step,
+    [data-panel="subtitles"],
+    [data-action="toggle-favorite"]
+  ) {
+  visibility: hidden;
+}
+
+.player-resume small {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (hover: hover) {
+  :is(.player-info, .player-dock):not(:hover, :focus-within)
+    [data-action="copy-text"] {
+    opacity: 0;
+  }
+}
+
+@media (min-width: 761px) and (max-width: 960px) {
+  .player-bar {
+    padding-inline: 10px;
+    grid-template-columns: minmax(0, 1fr) minmax(215px, 1.35fr) auto;
+    gap: 8px;
+  }
+}
+
+@media (max-width: 420px), (min-width: 761px) and (max-width: 860px) {
+  .player-tools {
+    gap: 1px;
+  }
+
+  .player-info .icon-button[data-action="copy-text"] {
+    display: none;
+  }
+
+  #player-volume {
+    width: 44px;
+  }
+}
+
+.playlist-order {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.playlist-order button {
+  padding: 6px 9px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.playlist-order button[aria-pressed="true"] {
+  background: var(--accent-dim);
+  color: var(--text);
+}
+
+.playlist-option .playlist-hidden,
+.playlist-detail .playlist-hidden {
+  display: block;
+  color: var(--muted);
+  white-space: normal;
+  font-size: 12px;
+}
+
+.playlist-detail .playlist-hidden {
+  margin-bottom: 12px;
+}
+
+.playlist-hidden a {
+  margin-left: 8px;
+  text-decoration: underline;
+}

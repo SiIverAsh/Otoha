@@ -14,6 +14,7 @@ import (
 
 // Dependencies bundles runtime services required by the HTTP server.
 type Dependencies struct {
+	Version string
 	Store   *db.Store
 	Search  *search.Engine
 	History *history.Service
@@ -51,6 +52,18 @@ func NewRouter(deps Dependencies) http.Handler {
 	apiMux.HandleFunc("GET /api/users", h.ListUsers)
 	apiMux.HandleFunc("POST /api/users", h.UpsertUser)
 
+	apiMux.HandleFunc("GET /api/discovery/series", h.SeriesOptions)
+	apiMux.HandleFunc("GET /api/discovery/facets", h.DiscoveryFacets)
+	apiMux.HandleFunc("GET /api/discovery/works", h.DiscoveryWorks)
+	apiMux.HandleFunc("GET /api/calendar", h.ReleaseCalendar)
+	apiMux.HandleFunc("GET /api/calendar/released", h.CalendarReleased)
+	apiMux.HandleFunc("GET /api/calendar/follow", h.FollowUpdates)
+	apiMux.HandleFunc("GET /api/calendar/source", h.FollowSource)
+	apiMux.HandleFunc("GET /api/works/{workno}/release-date", h.WorkReleaseDate)
+	apiMux.HandleFunc("GET /api/works/{workno}/introduction", h.WorkIntroduction)
+	apiMux.HandleFunc("GET /api/works/{workno}/credits", h.WorkCredits)
+	apiMux.HandleFunc("GET /api/works/{workno}/series", h.WorkSeries)
+	apiMux.HandleFunc("POST /api/translate", h.TranslateNames)
 	apiMux.HandleFunc("GET /api/works", h.ListWorks)
 	apiMux.HandleFunc("GET /api/works/facets", h.ListFacets)
 	apiMux.HandleFunc("GET /api/works/{workno}", h.GetWork)
@@ -83,13 +96,20 @@ func NewRouter(deps Dependencies) http.Handler {
 	apiMux.HandleFunc("GET /api/tasks/events", h.StreamTaskEvents)
 
 	apiMux.HandleFunc("POST /api/history/heartbeat", h.PostHeartbeat)
+	apiMux.HandleFunc("GET /api/history/{id}/queue", h.HistoryQueue)
 	apiMux.HandleFunc("GET /api/history", h.ListHistory)
 	apiMux.HandleFunc("GET /api/history/recent", h.ListRecentHistory)
 	apiMux.HandleFunc("DELETE /api/history/{id}", h.DeleteHistoryItem)
 	apiMux.HandleFunc("DELETE /api/history", h.ClearHistory)
 
+	protect := http.NewCrossOriginProtection()
+	apiMux.HandleFunc("GET /api/personal", h.PersonalData)
+	apiMux.HandleFunc("POST /api/personal/ratings", h.WorkRatings)
+	apiMux.Handle("PUT /api/personal", protect.Handler(http.HandlerFunc(h.RestorePersonalData)))
+	apiMux.Handle("PUT /api/preferences/mirror", protect.Handler(http.HandlerFunc(h.SetMirror)))
+	apiMux.Handle("DELETE /api/cache/covers", protect.Handler(http.HandlerFunc(h.ClearCovers)))
 	apiMux.HandleFunc("GET /api/settings", h.GetSettings)
-	apiMux.HandleFunc("PUT /api/settings", h.UpdateSettings)
+	apiMux.Handle("PUT /api/settings", protect.Handler(http.HandlerFunc(h.UpdateSettings)))
 	apiMux.HandleFunc("GET /api/export/metadata", h.ExportMetadata)
 	apiMux.HandleFunc("POST /api/import/metadata", h.ImportMetadata)
 

@@ -56,6 +56,7 @@ type API struct {
 
 	asmrOneFacets onlineFacetCache
 	asmr18Facets  onlineFacetCache
+	catalogPages  catalogPageCache
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -83,6 +84,10 @@ func decodeBody(r *http.Request, dst any) error {
 func (a *API) effectiveAgeMode(r *http.Request) string {
 	if explicit := strings.TrimSpace(r.URL.Query().Get("age")); explicit != "" {
 		return explicit
+	}
+	key := "otoha_age_" + strconv.FormatInt(UserFromContext(r.Context()).ID, 10)
+	if cookie, err := r.Cookie(key); err == nil && (cookie.Value == "general" || cookie.Value == "all") {
+		return cookie.Value
 	}
 	if a.Cfg.Snapshot().DefaultHideNSFW {
 		return "general"
@@ -758,7 +763,7 @@ func (a *API) GetCover(w http.ResponseWriter, r *http.Request) {
 	// Clean minimal SVG placeholder when offline / no cover image present
 	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=300")
-	_, _ = fmt.Fprintf(w, `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240"><rect width="320" height="240" fill="#18181b"/><text x="160" y="116" fill="#71717a" font-family="monospace" font-size="18" text-anchor="middle">%s</text><text x="160" y="140" fill="#52525b" font-family="sans-serif" font-size="12" text-anchor="middle">OTOHA</text></svg>`, workno)
+	_, _ = fmt.Fprintf(w, `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240"><rect width="320" height="240" fill="#202020"/><text x="160" y="116" fill="#bdbdbd" font-family="monospace" font-size="18" text-anchor="middle">%s</text><text x="160" y="140" fill="#939393" font-family="sans-serif" font-size="12" text-anchor="middle">OTOHA</text></svg>`, workno)
 }
 
 func (a *API) GetSubtitle(w http.ResponseWriter, r *http.Request) {
@@ -783,14 +788,24 @@ func (a *API) GetSubtitle(w http.ResponseWriter, r *http.Request) {
 		}
 		raw, fErr := fetchRemoteBytes(r, rt.SubtitleURL, a.Cfg.Snapshot().ScraperProxy)
 		if fErr != nil {
-			writeErr(w, http.StatusBadGateway, fErr.Error())
+			status := http.StatusBadGateway
+			var upstream *subtitleHTTPError
+			if errors.As(fErr, &upstream) && upstream.status >= 400 && upstream.status <= 599 {
+				status = upstream.status
+				if upstream.retryAfter != "" {
+					w.Header().Set("Retry-After", upstream.retryAfter)
+				}
+			}
+			// Network errors can include the entire signed URL.
+			writeErr(w, status, "字幕暂不可用")
 			return
 		}
-		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(strings.Split(rt.SubtitleURL, "?")[0])), ".")
+		filename, _, _ := strings.Cut(rt.SubtitleURL, "?")
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(filename)), ".")
 		if ext == "" {
 			ext = "lrc"
 		}
-		parsed := subtitle.ParseBytes(raw, filepath.Base(rt.SubtitleURL), ext)
+		parsed := subtitle.ParseBytes(raw, filepath.Base(filename), ext)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"found":    true,
 			"format":   parsed.Format,
@@ -822,6 +837,15 @@ func (a *API) GetSubtitle(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type subtitleHTTPError struct {
+	status     int
+	retryAfter string
+}
+
+func (e *subtitleHTTPError) Error() string {
+	return fmt.Sprintf("subtitle upstream HTTP %d", e.status)
+}
+
 func fetchRemoteBytes(r *http.Request, targetURL, proxyURL string) ([]byte, error) {
 	tr, err := stream.PooledTransport(proxyURL)
 	if err != nil {
@@ -841,7 +865,7 @@ func fetchRemoteBytes(r *http.Request, targetURL, proxyURL string) ([]byte, erro
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("upstream HTTP %d", resp.StatusCode)
+		return nil, &subtitleHTTPError{status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
@@ -1063,10 +1087,22 @@ func (a *API) GetSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) UpdateSettings(w http.ResponseWriter, r *http.Request) {
+	if !UserFromContext(r.Context()).IsAdmin {
+		writeErr(w, http.StatusForbidden, "仅管理员可更改服务设置")
+		return
+	}
 	var incoming config.Config
 	if err := decodeBody(r, &incoming); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
+	}
+	for i, address := range incoming.AsmrOneBaseURLs {
+		mirror, err := NormalizeMirror(address)
+		if err != nil || mirror == "" {
+			writeErr(w, http.StatusBadRequest, "请为镜像列表填写有效的 HTTPS 地址")
+			return
+		}
+		incoming.AsmrOneBaseURLs[i] = mirror
 	}
 
 	// Validate proxy URL syntax before saving (§9)

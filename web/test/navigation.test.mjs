@@ -498,6 +498,7 @@ test("favoriting an unopened online work preserves its source and cover", async 
   const work = {
     workno: "RJ000001",
     title: "Online work",
+    age_category: 1,
     live_source: "asmr18",
     live_category: "allages",
     cover_url: "https://img.dlsite.jp/example.jpg",

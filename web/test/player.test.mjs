@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { Script } from "node:vm";
+import { visibleLibraryWork } from "../src/library.js";
 
 // Exercise the player with browser, drawer and network test doubles.
 const source = readFileSync(new URL("../src/app.js", import.meta.url), "utf8")
@@ -19,6 +20,9 @@ const playerScript = new Script(`${source}
   openWorkDrawer = async (workno) => loadWorkDetail(workno);
   ({ audio, player: state.player, playSavedQueue, playQueueIndex, resetPlayer,
     seekTrack, resumeTrack, resumeFromHistory, setSleepTimer, renderPlayerHTML,
+    changeAge(age) { state.browseQuery = "?age=" + age; syncPlaybackAge(age); },
+    clearHistory() { revokePlayerRecording(); },
+    openDetail(detail) { state.detail = detail; syncWorkResume(); },
     togglePlayerCollapse, setQueueOpen, setSleepMenuOpen, closePlayerOverlay, renders, notices });
 `, { filename: "web/src/app.js" });
 
@@ -92,7 +96,8 @@ function fakeResponse(body) {
 
 function createPlayer(
   workDetail,
-  { elements = new Map(), preferences = new Map(), clipboard, prompt, onSyncTracks } = {},
+  { elements = new Map(), preferences = new Map(), clipboard, prompt, onSyncTracks,
+    onHistoryQueue, now = () => 1000 } = {},
 ) {
   const heartbeats = [];
   const syncRequests = [];
@@ -171,7 +176,10 @@ function createPlayer(
   const app = playerScript.runInNewContext({
     Audio: FakeAudio,
     FormData,
-    performance: { now: () => 1000 },
+    performance: { now },
+    URLSearchParams,
+    AbortSignal,
+    AbortController,
     window: {
       Hls: FakeHls,
       matchMedia: () => new EventTarget(),
@@ -181,6 +189,7 @@ function createPlayer(
     navigator: navigatorState,
     handleLibraryAction: () => false,
     isFavorite: () => false,
+    visibleLibraryWork,
     localStorage: {
       getItem: (key) => preferences.get(key) ?? null,
       setItem: (key, value) => preferences.set(key, String(value)),
@@ -210,6 +219,7 @@ function createPlayer(
         }
         return fakeResponse({});
       }
+      if (path.includes("/queue?")) return onHistoryQueue(path);
       assert.equal(path, "/api/history/heartbeat");
       heartbeats.push(JSON.parse(options.body));
       return fakeResponse({});
@@ -245,6 +255,9 @@ function createPlayer(
         found: true,
         cues: [{ start: 0, end: 5, text }],
       }));
+    },
+    sendSubtitles(trackId, response) {
+      pendingSubtitles.get(trackId)(response);
     },
     expireSleepTimer() {
       const timer = [...timers.values()].at(-1);
@@ -985,6 +998,16 @@ test("HLS manifest load failure reloads via loadSource and media recovery resume
   assert.equal(app.audio.paused, false);
 });
 
+test("explicit pause during HLS recovery cancels the pending automatic resume", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([{ ...firstTrack, streamIsHLS: true }], 0);
+  app.hls.emit("error", { fatal: true, type: "networkError", details: "manifestLoadError" });
+  await app.clickAction("player-toggle");
+  app.hls.emit("manifestParsed", {});
+  assert.equal(app.audio.paused, true);
+  assert.equal(app.player.playing, false);
+});
+
 test("non-HLS audio error event flags player error so clicking play reloads cleanly", async () => {
   const app = createPlayer();
   await app.playSavedQueue([firstTrack], 0);
@@ -1004,4 +1027,352 @@ test("non-HLS audio error event flags player error so clicking play reloads clea
   assert.equal(app.notices.length, 0);
   assert.equal(app.player.error, "");
   assert.equal(app.audio.paused, false);
+});
+
+test("private listening revokes history for the whole queue, including automatic advance", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([firstTrack, secondTrack], 0);
+  await app.clickAction("toggle-incognito");
+  const recorded = app.heartbeats.length;
+  app.audio.currentTime = 12;
+  app.audio.dispatchEvent(new Event("seeked"));
+  await app.clickAction("toggle-incognito");
+  app.audio.finish();
+  await setImmediate();
+  app.audio.loadMetadata();
+  assert.equal(app.player.track.id, secondTrack.id);
+  assert.equal(app.heartbeats.length, recorded);
+
+  await app.playSavedQueue([firstTrack], 0);
+  app.audio.loadMetadata();
+  assert.equal(app.heartbeats.length, recorded + 1);
+  assert.equal(app.heartbeats.at(-1).listened_delta, 0);
+});
+
+test("resume restores rate without counting buffering or speed as listening time", async () => {
+  let clock = 1000;
+  const app = createPlayer({
+    title: firstTrack.workTitle, workno: firstTrack.workno, tracks: [firstTrack],
+  }, { now: () => clock });
+  await app.resumeFromHistory({
+    workno: firstTrack.workno,
+    track_id: firstTrack.id,
+    position: 7,
+    queue_ctx: JSON.stringify({ track_ids: [1], playback_rate: 1.5 }),
+  });
+  app.audio.loadMetadata();
+  assert.equal(app.audio.playbackRate, 1.5);
+  assert.equal(app.audio.currentTime, 7);
+  assert.equal(app.heartbeats.at(-1).queue.playback_rate, 1.5);
+  app.audio.dispatchEvent(new Event("playing"));
+  clock += 2000;
+  app.audio.dispatchEvent(new Event("waiting"));
+  clock += 10000;
+  app.audio.dispatchEvent(new Event("playing"));
+  clock += 1000;
+  app.audio.pause();
+  assert.equal(app.heartbeats.at(-1).listened_delta, 3);
+});
+
+test("playlist history restores visible tracks only, in saved order", async () => {
+  const app = createPlayer(undefined, {
+    onHistoryQueue: (path) => {
+      assert.equal(path, "/api/history/42/queue?age=general");
+      return fakeResponse({ tracks: [secondTrack, firstTrack] });
+    },
+  });
+  await app.resumeFromHistory({
+    id: 42, workno: firstTrack.workno, track_id: 1, position: 5,
+    queue_ctx: JSON.stringify({
+      playlist: true, current_index: 2, track_ids: [2, 3, 1], playback_rate: 1.25,
+    }),
+  });
+  app.audio.loadMetadata();
+  assert.equal(app.player.queueIndex, 1);
+  assert.equal(app.audio.currentTime, 5);
+  assert.equal(app.audio.playbackRate, 1.25);
+  assert.equal(app.heartbeats.at(-1).queue.playlist, true);
+  assert.deepEqual(app.heartbeats.at(-1).queue.track_ids, [2, 1]);
+});
+
+test("repeat modes restart one track and wrap to the first track in the queue", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([firstTrack, secondTrack], 1);
+  app.player.repeat = "one";
+  app.audio.finish();
+  await setImmediate();
+  assert.equal(app.audio.paused, false);
+  assert.equal(app.player.queueIndex, 1);
+  app.player.repeat = "all";
+  app.audio.finish();
+  await setImmediate();
+  assert.equal(app.player.queueIndex, 0);
+});
+
+test("short chapters restart on repeat instead of being treated as seamless rollover", async () => {
+  const app = createPlayer();
+  const chapter = { ...firstTrack, source_track_id: 10, start_seconds: 2, end_seconds: 3, duration: 1 };
+  await app.playSavedQueue([chapter], 0);
+  app.audio.loadMetadata();
+  app.player.repeat = "one";
+  app.audio.currentTime = 3.01;
+  app.audio.dispatchEvent(new Event("timeupdate"));
+  await setImmediate();
+  assert.equal(app.audio.currentTime, 2);
+  assert.equal(app.player.currentTime, 0);
+});
+
+test("cached ASMR18 entries without a page category open by track ID", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([{ ...firstTrack, live_source: "asmr18" }], 0);
+  const details = app.renderPlayerHTML().match(/class="player-work-details"[^>]+/)[0];
+  assert.doesNotMatch(details, /data-live-source/);
+  assert.match(details, /data-track-id="1"/);
+});
+
+test("network return resets exhausted playback recovery but respects an explicit pause", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([{ ...firstTrack, is_remote: true }], 0);
+  for (const delay of [1_000, 3_000, 8_000]) {
+    app.audio.dispatchEvent(new Event("error"));
+    await app.runTimer(delay);
+  }
+  app.audio.dispatchEvent(new Event("error"));
+  assert.ok(app.player.error);
+  app.setOnline(false);
+  app.setOnline(true);
+  await setImmediate();
+  assert.equal(app.syncRequests.length, 4);
+  assert.equal(app.audio.paused, false);
+  await app.clickAction("player-toggle");
+  app.setOnline(false);
+  app.setOnline(true);
+  await setImmediate();
+  assert.equal(app.syncRequests.length, 4);
+  assert.equal(app.audio.paused, true);
+});
+
+test("end-of-work sleep overrides repeat and stops before the next work", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([firstTrack, { ...firstTrack, id: 3 }, secondTrack], 0);
+  app.player.repeat = "one";
+  await app.clickAction("set-sleep-timer", { boundary: "work" });
+  app.audio.finish();
+  await setImmediate();
+  assert.equal(app.player.track.id, 3);
+  app.audio.finish();
+  await setImmediate();
+  assert.equal(app.player.track.id, 3);
+  assert.equal(app.audio.paused, true);
+  assert.equal(app.player.sleepBoundary, "");
+  assert.equal(app.player.repeat, "one");
+});
+
+test("end-of-track sleep stops at a split segment; manual next clears it", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([{ ...firstTrack, start_seconds: 5, end_seconds: 27 }, secondTrack], 0);
+  app.audio.loadMetadata();
+  await app.clickAction("set-sleep-timer", { boundary: "track" });
+  app.audio.currentTime = 27;
+  app.audio.dispatchEvent(new Event("timeupdate"));
+  await setImmediate();
+  assert.equal(app.audio.paused, true);
+  assert.equal(app.player.track.id, 1);
+  assert.equal(app.player.sleepBoundary, "");
+  await app.clickAction("set-sleep-timer", { boundary: "track" });
+  await app.clickAction("player-next");
+  assert.equal(app.player.sleepBoundary, "");
+});
+
+function subtitleFailure(status, retryAfter) {
+  return { ok: false, status, headers: { get: () => retryAfter }, json: async () => ({}) };
+}
+
+test("subtitle retries observe Retry-After, stop after two attempts and allow manual retry", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([firstTrack], 0);
+  app.sendSubtitles(1, subtitleFailure(429, "3"));
+  await setImmediate();
+  await app.runTimer(3_000);
+  app.sendSubtitles(1, subtitleFailure(503));
+  await setImmediate();
+  await app.runTimer(2_000);
+  app.sendSubtitles(1, subtitleFailure(502));
+  await setImmediate();
+  assert.match(app.renderPlayerHTML(), /重试字幕/);
+  assert.ok(![...app.timers.values()].some((timer) => [1_000, 2_000].includes(timer.delay)));
+  await app.clickAction("retry-subtitles");
+  app.resolveSubtitle(1, "测试");
+  await setImmediate();
+  assert.equal(app.subtitle.textContent, "测试");
+});
+
+test("subtitle retries stop for a missing file, long backoff or a track change", async () => {
+  const app = createPlayer();
+  for (const response of [subtitleFailure(404), subtitleFailure(429, "30")]) {
+    await app.playSavedQueue([firstTrack], 0);
+    app.sendSubtitles(1, response);
+    await setImmediate();
+    assert.doesNotMatch(app.renderPlayerHTML(), /重试字幕/);
+    assert.ok(![...app.timers.values()].some((timer) => [1_000, 30_000].includes(timer.delay)));
+  }
+  await app.playSavedQueue([firstTrack], 0);
+  app.sendSubtitles(1, subtitleFailure(500));
+  await setImmediate();
+  assert.ok([...app.timers.values()].some((timer) => timer.delay === 1_000));
+  await app.playSavedQueue([secondTrack], 0);
+  assert.ok(![...app.timers.values()].some((timer) => timer.delay === 1_000));
+});
+
+test("transient subtitle failure retries on reconnect and overlapping cues remain selectable", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([firstTrack], 0);
+  app.audio.loadMetadata();
+  app.setOnline(false);
+  app.sendSubtitles(1, { ok: false, status: 502, json: async () => ({}) });
+  await setImmediate();
+  assert.match(app.renderPlayerHTML(), /重试字幕/);
+  app.setOnline(true);
+  app.sendSubtitles(1, fakeResponse({ found: true, format: "srt", cues: [
+    { start: 3, end: 5, text: "<绘本>" },
+    { start: 1, end: 4, text: "第一行" },
+    { start: 1, end: 2, text: "   " },
+  ] }));
+  await setImmediate();
+  app.audio.currentTime = 3.5;
+  app.audio.dispatchEvent(new Event("timeupdate"));
+  assert.equal(app.subtitle.textContent, "第一行\n<绘本>");
+  assert.equal(app.player.cues.length, 2);
+  app.audio.pause();
+  await app.clickAction("player-cue", { index: "0" });
+  assert.equal(app.audio.currentTime, 1);
+  assert.equal(app.audio.paused, false);
+});
+
+test("refreshing an HLS stream after segment rollover keeps error recovery attached", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([
+    { ...firstTrack, source_track_id: 15, start_seconds: 0, end_seconds: 22, streamIsHLS: true },
+    { ...firstTrack, id: 2, source_track_id: 15, start_seconds: 22, end_seconds: 50, streamIsHLS: true },
+  ], 0);
+  app.audio.loadMetadata();
+  app.audio.currentTime = 22.1;
+  app.audio.dispatchEvent(new Event("timeupdate"));
+  await setImmediate();
+  assert.equal(app.hls.instances, 1);
+  app.hls.emit("error", { fatal: true, type: "networkError", response: { code: 403 } });
+  assert.match(app.player.status, /自动重试/);
+});
+
+test("narrowing visibility drops hidden queue tracks and releases hidden active playback immediately", async () => {
+  const app = createPlayer();
+  const tracks = [{ ...firstTrack, age_category: 3 }, { ...secondTrack, age_category: 1 }];
+  await app.playSavedQueue(tracks, 1, { playlist: true });
+  app.changeAge("general");
+  assert.equal(app.player.queueIndex, 0);
+  assert.equal(app.player.queue.length, 1);
+  assert.equal(app.player.track.id, secondTrack.id);
+  assert.equal(app.audio.paused, false);
+  app.changeAge("all");
+  await app.clickAction("toggle-incognito");
+  await app.playSavedQueue(tracks, 0, { playlist: true });
+  app.changeAge("general");
+  assert.equal(app.player.track, null);
+  assert.equal(app.player.incognito, true);
+  assert.equal(app.audio.paused, true);
+  assert.equal(app.audio.src, undefined);
+});
+
+test("clearing history revokes checkpoints until a new selection", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([firstTrack, secondTrack], 0);
+  app.clearHistory();
+  app.audio.loadMetadata();
+  app.audio.finish();
+  await setImmediate();
+  app.audio.loadMetadata();
+  assert.equal(app.player.track.id, secondTrack.id);
+  assert.equal(app.heartbeats.length, 0);
+  await app.playSavedQueue([firstTrack], 0);
+  app.audio.loadMetadata();
+  assert.equal(app.heartbeats.length, 1);
+});
+
+test("the work drawer resumes the matching folder, speed and original track", async () => {
+  const region = { replaceChildren() { this.innerHTML = ""; } };
+  const app = createPlayer(undefined, { elements: new Map([["#resume-work", region]]) });
+  const detail = {
+    workno: firstTrack.workno, title: firstTrack.workTitle,
+    resume: { track_id: firstTrack.id, position: 4, queue_ctx: '{"playback_rate":1.25}' },
+    tracks: [{ ...firstTrack, rel_path: "A/01.wav" }, { ...secondTrack, rel_path: "B/01.wav" }],
+  };
+  app.openDetail(detail);
+  assert.match(region.innerHTML, /继续上次收听/);
+  await app.clickAction("resume-work");
+  app.audio.loadMetadata();
+  assert.equal(app.player.queue.length, 1);
+  assert.equal(app.player.track.id, 1);
+  assert.equal(app.audio.playbackRate, 1.25);
+  assert.equal(app.audio.currentTime, 4);
+  app.openDetail({ ...detail, tracks: [detail.tracks[1]] });
+  assert.equal(region.innerHTML, "");
+});
+
+test("sleep deadline is checked against the clock when background timers are suspended", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([firstTrack], 0);
+  app.setSleepTimer(15);
+  app.player.sleepDeadline = Date.now() - 1;
+  app.audio.dispatchEvent(new Event("timeupdate"));
+  assert.equal(app.player.sleepDeadline, 0);
+  assert.equal(app.audio.paused, true);
+});
+
+test("the user can cancel pending remote playback while offline", async () => {
+  const app = createPlayer();
+  await app.playSavedQueue([{ ...firstTrack, is_remote: true }], 0);
+  app.setOnline(false);
+  app.audio.dispatchEvent(new Event("error"));
+  await app.clickAction("player-toggle");
+  app.setOnline(true);
+  await setImmediate();
+  assert.equal(app.audio.paused, true);
+  assert.equal(app.player.status, "");
+  assert.equal(app.syncRequests.length, 0);
+});
+
+test("remote history refresh preserves absolute source time when a chapter boundary moved", async () => {
+  const first = { ...firstTrack, id: 10, streamIsHLS: true, start_seconds: 0, end_seconds: 20, source_track_id: 99 };
+  const second = { ...first, id: 11, start_seconds: 20, end_seconds: 60, duration: 40 };
+  const detail = {
+    workno: firstTrack.workno, title: firstTrack.workTitle, tracks: [first, second],
+  };
+  const app = createPlayer(detail, {
+    onSyncTracks: () => fakeResponse({ ...detail, tracks: [
+      { ...first, end_seconds: 30, duration: 30 },
+      { ...second, start_seconds: 30, duration: 30 },
+    ] }),
+  });
+  await app.resumeFromHistory({
+    workno: detail.workno, track_id: second.id, position: 4,
+    queue_ctx: JSON.stringify({ track_ids: [10, 11], playback_rate: 1.5 }),
+  });
+  assert.equal(app.player.track.id, first.id);
+  assert.equal(app.hls.config.startPosition, 24);
+  assert.equal(app.audio.playbackRate, 1.5);
+});
+
+test("refreshing a changed version never silently switches directories with the same track order", async () => {
+  const track = { ...firstTrack, ord: 1, rel_path: "SE/01.mp3", is_remote: true };
+  const detail = { workno: firstTrack.workno, title: firstTrack.workTitle, tracks: [track] };
+  const app = createPlayer(detail, {
+    onSyncTracks: () => fakeResponse({ ...detail, tracks: [
+      { ...track, id: 110, rel_path: "no-SE/01.mp3" },
+    ] }),
+  });
+  await assert.rejects(app.resumeFromHistory({
+    workno: detail.workno, track_id: track.id, position: 4,
+    queue_ctx: JSON.stringify({ track_ids: [1] }),
+  }), /请选择|重新选择/);
+  assert.equal(app.player.track, null);
 });

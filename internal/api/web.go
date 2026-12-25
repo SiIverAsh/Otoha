@@ -15,8 +15,9 @@ import (
 )
 
 type webPages struct {
-	api    *handlers.API
-	logger *log.Logger
+	api     *handlers.API
+	logger  *log.Logger
+	version string
 }
 
 func webRouter(deps Dependencies, api *handlers.API) http.Handler {
@@ -24,7 +25,7 @@ func webRouter(deps Dependencies, api *handlers.API) http.Handler {
 	if logger == nil {
 		logger = log.Default()
 	}
-	pages := webPages{api: api, logger: logger}
+	pages := webPages{api: api, logger: logger, version: deps.Version}
 
 	mux := http.NewServeMux()
 	mux.Handle("/assets/", web.Assets())
@@ -33,6 +34,7 @@ func webRouter(deps Dependencies, api *handlers.API) http.Handler {
 	mux.Handle("GET /{$}", pages.requireUser(pages.page("works")))
 	mux.Handle("GET /people", pages.requireUser(pages.page("people")))
 	mux.Handle("GET /tags", pages.requireUser(pages.page("tags")))
+	mux.Handle("GET /calendar", pages.requireUser(pages.page("calendar")))
 	mux.Handle("GET /favorites", pages.requireUser(pages.page("favorites")))
 	mux.Handle("GET /playlists", pages.requireUser(pages.page("playlists")))
 	mux.Handle("GET /history", pages.requireUser(pages.page("history")))
@@ -96,6 +98,8 @@ func (pages webPages) page(tab string) http.HandlerFunc {
 			content, err = pages.api.CatalogPage(r, tab)
 		case "history", "settings":
 			content, err = pages.api.ManagementPage(r, tab)
+		case "calendar":
+			content = views.ReleaseCalendar()
 		case "favorites", "playlists":
 			content = views.BrowserLibrary()
 		}
@@ -108,7 +112,15 @@ func (pages webPages) page(tab string) http.HandlerFunc {
 		}
 
 		snapshot := pages.api.Cfg.Snapshot()
+		var mirrorHost string
+		if len(snapshot.AsmrOneBaseURLs) > 0 {
+			if mirror, err := url.Parse(snapshot.AsmrOneBaseURLs[0]); err == nil {
+				mirrorHost = mirror.Hostname()
+			}
+		}
 		shell := views.Shell{
+			Version:           pages.version,
+			MirrorHost:        mirrorHost,
 			Tab:               tab,
 			Query:             pages.api.CatalogQuery(r),
 			User:              UserFromContext(r.Context()),

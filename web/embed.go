@@ -6,7 +6,7 @@ import (
 	"net/http"
 )
 
-//go:embed src/*.js src/styles.css src/vendor
+//go:embed src/*.js src/*.css src/vendor
 var assets embed.FS
 
 // Assets serves static browser assets from the application binary.

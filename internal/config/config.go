@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,10 +12,14 @@ import (
 
 // Config holds all server, scanner, scraper, and privacy settings.
 type Config struct {
-	mu *sync.RWMutex `json:"-"`
+	mu      *sync.RWMutex `json:"-"`
+	DataDir string        `json:"data_dir"`
+	settings
+}
 
+// Updates replace only the settings and retain the lock shared by readers.
+type settings struct {
 	ListenAddr           string   `json:"listen_addr"`
-	DataDir              string   `json:"data_dir"`
 	AuthEnabled          bool     `json:"auth_enabled"`
 	DefaultHideNSFW      bool     `json:"default_hide_nsfw"`
 	ScraperLocale        string   `json:"scraper_locale"`
@@ -40,10 +45,8 @@ func Default(dataDir string) *Config {
 	if dataDir == "" {
 		dataDir = "data"
 	}
-	return &Config{
-		mu:                 &sync.RWMutex{},
+	defaults := settings{
 		ListenAddr:         "127.0.0.1:8090",
-		DataDir:            dataDir,
 		AuthEnabled:        false,
 		DefaultHideNSFW:    true, // §3.4 & §12: hide R15/R18 by default unless toggled
 		ScraperLocale:      "zh_cn",
@@ -70,6 +73,7 @@ func Default(dataDir string) *Config {
 		SessionMergeSec:      1800, // 30 minutes
 		WebDAVEnabled:        true,
 	}
+	return &Config{mu: &sync.RWMutex{}, DataDir: dataDir, settings: defaults}
 }
 
 func (c *Config) ConfigFilePath() string {
@@ -161,6 +165,10 @@ func (c *Config) Save() error {
 	mu := c.ensureMu()
 	mu.Lock()
 	defer mu.Unlock()
+	return c.save()
+}
+
+func (c *Config) save() error {
 	if err := os.MkdirAll(c.DataDir, 0o755); err != nil {
 		return err
 	}
@@ -180,6 +188,10 @@ func (c *Config) Snapshot() Config {
 	mu := c.ensureMu()
 	mu.RLock()
 	defer mu.RUnlock()
+	return c.snapshot()
+}
+
+func (c *Config) snapshot() Config {
 	cp := *c
 	cp.mu = nil
 	cp.ScanIgnorePatterns = append([]string(nil), c.ScanIgnorePatterns...)
@@ -187,11 +199,20 @@ func (c *Config) Snapshot() Config {
 	return cp
 }
 
-// Update applies mutator under write lock and persists to disk.
+// Update publishes a settings change only after the file is saved.
 func (c *Config) Update(fn func(*Config)) error {
 	mu := c.ensureMu()
 	mu.Lock()
-	fn(c)
-	mu.Unlock()
-	return c.Save()
+	defer mu.Unlock()
+	next := c.snapshot()
+	fn(&next)
+	// The open database and cache directories are tied to this root.
+	if next.DataDir != c.DataDir {
+		return errors.New("cannot change the running service's data directory")
+	}
+	if err := next.save(); err != nil {
+		return err
+	}
+	c.settings = next.settings
+	return nil
 }

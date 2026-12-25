@@ -226,3 +226,28 @@ func TestBrowseFilteredRejectsTaxonomyOperators(t *testing.T) {
 		})
 	}
 }
+
+func TestTagIntersectionUsesNativeQueryAndRejectsOperators(t *testing.T) {
+	requests := 0
+	client := &Client{http: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requests++
+		if r.URL.String() != BaseURL+"/page/2/?category_name=allages&tag=asmr%2Bforest%2Brain" {
+			t.Fatalf("unexpected URL: %s", r.URL)
+		}
+		return responseFor(r, http.StatusOK, `<main id="main"><div class="post-list"><a href="/allages/rj01752865/">Rain</a></div></main>`), nil
+	})}}
+	filters := CatalogFilters{Tag: "rain", ExtraTags: []string{"asmr", "forest"}, Category: "allages"}
+	page, err := client.BrowseFiltered(t.Context(), filters, 2)
+	if err != nil || len(page.Works) != 1 {
+		t.Fatalf("page = %+v, err = %v", page, err)
+	}
+	for _, slug := range []string{"a+b", "one%2Ctwo", "two%20words", "../bad", "foo%2Fbar"} {
+		filters.ExtraTags = []string{slug}
+		if _, err := client.BrowseFiltered(t.Context(), filters, 1); err == nil {
+			t.Errorf("expected rejection of %q", slug)
+		}
+	}
+	if requests != 1 {
+		t.Fatalf("made %d requests, expected one", requests)
+	}
+}

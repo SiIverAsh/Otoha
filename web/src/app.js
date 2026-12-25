@@ -7,12 +7,16 @@ import {
   isFavorite,
   isLibraryPersistent,
   refreshLibrary,
+  refreshMissingRatings,
   renderPlaylists,
   setLibraryUser,
   showPlaylistPicker,
+  showWorkPicker,
+  favoritePage,
   syncPlaylistForms,
   syncPlaylistPicker,
   toggleFavorite,
+  visibleLibraryWork,
 } from "./library.js";
 import { closeDropdown, enhanceDropdowns } from "./dropdowns.js";
 
@@ -32,10 +36,13 @@ function savePreference(key, value) {
   }
 }
 
+const systemLight = window.matchMedia("(prefers-color-scheme: light)");
+
 const state = {
   tab: "works",
   browseQuery: "",
-  theme: readPreference("theme", "dark") === "light" ? "light" : "dark",
+  favoriteFilter: "",
+  theme: readPreference("theme", "system"),
   sidebarCollapsed: readPreference("sidebar", "expanded") === "collapsed",
   sidebarHidden: readPreference("sidebar-hidden", "false") === "true",
   playerCollapsed: readPreference("player-collapsed", "false") === "true",
@@ -58,19 +65,31 @@ const state = {
     currentTime: 0,
     duration: 0,
     playbackRate: 1.0,
+    repeat: "off",
+    playlist: false,
     incognito: false,
+    privateQueue: false,
     showSubtitles: true,
     cues: [],
     activeSubtitle: "",
+    subtitleFormat: "",
+    subtitleStatus: "",
+    subtitleRetry: false,
+    panel: "queue",
     status: "",
     error: "",
     sleepMenuOpen: false,
     sleepDeadline: 0,
+    sleepBoundary: "",
   },
   heartbeatIntervalSec: 30,
 };
 
 const SEEK_STEP_SECONDS = 5;
+const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2];
+const REPEAT_LABELS = { off: "顺序播放", one: "单曲循环", all: "列表循环" };
+const PLAYER_REQUEST_TIMEOUT = 30_000;
+const QUEUE_CHANGED = "原队列中的音轨有变化，请打开作品重新选择版本";
 const HLS_MAX_RECOVERIES = 2;
 const HLS_MANIFEST_RETRY_DELAY_MS = 500;
 const MEDIA_NETWORK_NO_SOURCE = 3;
@@ -78,6 +97,9 @@ const SEGMENT_ROLLOVER_TOLERANCE_SECONDS = 1.5;
 const STALLED_BUFFER_MS = 15_000;
 const STABLE_PLAYBACK_MS = 30_000;
 const RECOVERY_DELAYS_MS = [1_000, 3_000, 8_000];
+const SUBTITLE_RETRY_DELAYS_MS = [1_000, 2_000];
+const SUBTITLE_MAX_RETRY_MS = 10_000;
+const SUBTITLE_RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504]);
 const REFRESH_TRIGGER_HTTP_CODES = new Set([401, 403, 404, 410]);
 const audio = new Audio();
 let hlsPlayer = null;
@@ -86,13 +108,18 @@ let pendingSeek = null;
 let playerRequestId = 0;
 let trackStopPromise = null;
 let sleepTimer = null;
+let subtitleTimer = null;
+let subtitleRetryTimer = null;
+let subtitleTransfer = null;
+let browserPlayer = null;
 let lastAudibleVolume = audio.volume;
 const recovery = {
   wantsPlayback: false,
   attempts: 0,
-  inFlight: false,
+  inFlight: null,
   waitingForNetwork: false,
   internalPause: false,
+  resumeOnHlsReady: false,
   stallTimer: null,
   retryTimer: null,
   stableTimer: null,
@@ -125,12 +152,24 @@ async function api(path, opts = {}) {
     headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(opts.body);
   }
-  const resp = await fetch(path, Object.assign({}, opts, { headers }));
-  const data = await resp.json().catch(() => ({}));
+  const timeout = globalThis.AbortSignal?.timeout?.(60_000);
+  const signal = opts.signal && timeout && AbortSignal.any
+    ? AbortSignal.any([opts.signal, timeout]) : opts.signal ?? timeout;
+  const resp = await fetch(path, { ...opts, headers, signal });
+  let data = {};
+  if (resp.status !== 204) {
+    try {
+      data = await resp.json();
+    } catch (error) {
+      if (resp.ok) throw new Error("服务器返回了无效的 JSON", { cause: error });
+      if (error.name !== "SyntaxError") throw error;
+    }
+  }
   if (!resp.ok) {
     const err = new Error(data.error || `HTTP ${resp.status}`);
     err.data = data;
     err.status = resp.status;
+    err.retryAfter = resp.headers?.get("Retry-After");
     throw err;
   }
   return data;
@@ -257,9 +296,10 @@ function ageBadgeHTML(cat) {
 function accumulateListened() {
   if (!state.player.playing || !lastPlayTickMs) return;
   const now = performance.now();
-  const delta = Math.max(0, (now - lastPlayTickMs) / 1000) * (audio.playbackRate || 1);
+  // Statistics track real listening time, independent of playback speed.
+  const delta = Math.max(0, (now - lastPlayTickMs) / 1000);
   lastPlayTickMs = now;
-  if (delta < 120) {
+  if (!state.player.privateQueue && delta < 120) {
     unsentListenedSec += delta;
   }
 }
@@ -313,6 +353,8 @@ function clearRecoveryTimer(field) {
 }
 
 function cancelRecovery({ resetAttempts = true, clearStatus = true } = {}) {
+  recovery.inFlight?.abort();
+  recovery.inFlight = null;
   clearRecoveryTimer("stallTimer");
   clearRecoveryTimer("retryTimer");
   clearRecoveryTimer("stableTimer");
@@ -324,15 +366,16 @@ function cancelRecovery({ resetAttempts = true, clearStatus = true } = {}) {
 }
 
 function pauseAudioInternally() {
+  recovery.resumeOnHlsReady = false;
+  if (audio.paused) return;
+  // Browsers dispatch pause asynchronously, after pause() has returned.
   recovery.internalPause = true;
-  try {
-    audio.pause();
-  } finally {
-    recovery.internalPause = false;
-  }
+  audio.pause();
 }
 
 function waitForNetworkRecovery() {
+  recovery.inFlight?.abort();
+  recovery.inFlight = null;
   clearRecoveryTimer("stallTimer");
   clearRecoveryTimer("retryTimer");
   clearRecoveryTimer("stableTimer");
@@ -377,67 +420,62 @@ function normalizeRelPath(path) {
   return String(path || "").replace(/\\/g, "/");
 }
 
-function remapQueueAfterRefresh(currentQueue, currentIndex, trackPos, mediaPos, refreshed, currentTrack, source) {
-  const workContext = {
-    workno: refreshed.workno || currentTrack.workno,
-    title: refreshed.title || currentTrack.workTitle || state.player.workTitle,
-    vas: Array.isArray(refreshed.vas) ? refreshed.vas : (currentTrack.workVas || state.player.workVas),
-    live_source: currentTrack.live_source || source || undefined,
-    live_category: currentTrack.live_category,
-  };
-  const refreshedTracks = withWorkContext(refreshed.tracks, workContext);
-  const byId = new Map();
-  const byRelPath = new Map();
-  const byOrd = new Map();
-  for (const track of refreshedTracks) {
-    byId.set(track.id, track);
-    const rel = normalizeRelPath(track.rel_path);
-    if (rel && !byRelPath.has(rel)) byRelPath.set(rel, track);
-    if (track.ord > 0 && !byOrd.has(track.ord)) byOrd.set(track.ord, track);
-  }
-  const findUpdated = (old) => {
-    if (old.workno !== workContext.workno) return old;
-    if (byId.has(old.id)) return byId.get(old.id);
-    if (old.start_seconds != null) {
-      const byStart = refreshedTracks.find((t) =>
-        t.start_seconds != null && Math.abs(t.start_seconds - old.start_seconds) < 1);
-      if (byStart) return byStart;
+function remapQueueAfterRefresh({ queue, index, position, playlist, refreshed }) {
+  const current = queue[index];
+  const source = remoteTrackSource(current);
+  const tracks = withWorkContext(refreshed.tracks, {
+    workno: refreshed.workno ?? current.workno,
+    title: refreshed.title ?? current.workTitle,
+    vas: refreshed.vas ?? current.workVas,
+    circle_name: refreshed.circle_name ?? current.workCircle,
+    age_category: refreshed.age_category ?? current.age_category,
+    tags: refreshed.tags ?? current.workTags?.map((name) => ({ name })),
+    live_source: current.live_source ?? source,
+    live_category: current.live_category,
+  });
+  const sourceId = current.source_track_id ?? current.id;
+  const chapters = tracks.filter((track) => track.source_track_id === sourceId);
+  const mediaPosition = position + (current.start_seconds ?? 0);
+  if (!playlist && source === "asmr18" && (current.source_track_id != null || chapters.length)) {
+    // Renewed manifests can split one source into a different number of
+    // chapters. Map the absolute time even when an old track ID survived.
+    const sameSource = tracks.find((track) => track.id === sourceId);
+    let segments = chapters;
+    if (!segments.length && sameSource) segments = [sameSource];
+    if (!segments.length && new Set(tracks.map((track) => track.source_track_id)).size === 1) {
+      segments = tracks;
     }
-    const rel = normalizeRelPath(old.rel_path);
-    if (rel && byRelPath.has(rel)) return byRelPath.get(rel);
-    if (old.ord > 0 && byOrd.has(old.ord)) return byOrd.get(old.ord);
-    return old;
-  };
-
-  const isSingleWorkQueue = currentQueue.length > 0 &&
-    currentQueue.every((t) => t.workno === workContext.workno);
-  const isSegmentedWork = currentTrack.start_seconds != null ||
-    currentTrack.source_track_id != null ||
-    refreshedTracks.some((t) => t.start_seconds != null);
-  if (isSingleWorkQueue && isSegmentedWork && !byId.has(currentTrack.id)) {
-    let targetIdx = refreshedTracks.findIndex((t) =>
-      mediaPos >= (t.start_seconds ?? 0) &&
-      (t.end_seconds == null || mediaPos < t.end_seconds));
-    if (targetIdx < 0) targetIdx = refreshedTracks.length - 1;
-    const targetTrack = refreshedTracks[targetIdx];
-    const relativePos = Math.max(0, mediaPos - (targetTrack.start_seconds ?? 0));
-    return {
-      tracks: refreshedTracks,
-      index: targetIdx,
-      position: relativePos,
-    };
+    const active = segments.findIndex((track) =>
+      mediaPosition >= (track.start_seconds ?? 0) &&
+      (track.end_seconds == null || mediaPosition < track.end_seconds));
+    if (active >= 0) {
+      return {
+        tracks: segments, index: active,
+        position: mediaPosition - (segments[active].start_seconds ?? 0),
+      };
+    }
+    if (!segments.length) return null;
+    const replay = segments.findIndex((track) => track.id === current.id);
+    return { tracks: segments, index: Math.max(0, replay), position: 0 };
   }
 
-  const updatedQueue = currentQueue.map(findUpdated);
-  const updatedCurrent = updatedQueue[currentIndex] || currentTrack;
-  const clampedPos = updatedCurrent.duration > 0 && trackPos >= updatedCurrent.duration
-    ? Math.max(0, updatedCurrent.duration - 1)
-    : trackPos;
-  return {
-    tracks: updatedQueue,
-    index: currentIndex,
-    position: Math.max(0, clampedPos),
-  };
+  const byId = new Map(tracks.map((track) => [track.id, track]));
+  const byPath = new Map(tracks.map((track) => [normalizeRelPath(track.rel_path), track]));
+  const updated = [];
+  for (const track of queue) {
+    if (track.workno !== current.workno || remoteTrackSource(track) !== source) {
+      updated.push(track);
+      continue;
+    }
+    const originalPath = normalizeRelPath(track.rel_path);
+    const candidate = byId.get(track.id) ?? (originalPath && byPath.get(originalPath));
+    // Audio versions in parallel folders often have identical ordinals.
+    if (!candidate || (originalPath && normalizeRelPath(candidate.rel_path) !== originalPath)) return null;
+    updated.push(candidate);
+  }
+  const duration = updated[index].duration;
+  const nextPosition = duration > 0 && position >= duration ? 0 : position;
+  return { tracks: updated, index, position: Math.max(0, nextPosition) };
 }
 
 function schedulePlaybackRecovery(reason, fallbackError = "自动恢复失败，请点击播放重试") {
@@ -460,7 +498,8 @@ function schedulePlaybackRecovery(reason, fallbackError = "自动恢复失败，
     return;
   }
   if (recovery.attempts >= RECOVERY_DELAYS_MS.length) {
-    recovery.wantsPlayback = false;
+    // The next online event can recover a failed queue without a manual tap.
+    recovery.waitingForNetwork = true;
     pauseAudioInternally();
     state.player.playing = false;
     lastPlayTickMs = 0;
@@ -481,64 +520,54 @@ function schedulePlaybackRecovery(reason, fallbackError = "自动恢复失败，
   recovery.retryTimer = setTimeout(() => {
     recovery.retryTimer = null;
     if (generation !== playerRequestId || !recovery.wantsPlayback) return;
-    executePlaybackRecovery(fallbackError);
+    executePlaybackRecovery(fallbackError).catch(reportRequestError);
   }, delay);
 }
 
 async function executePlaybackRecovery(fallbackError = "自动恢复失败，请点击播放重试") {
-  const currentTrack = state.player.track;
-  if (recovery.inFlight || !recovery.wantsPlayback || !currentTrack) return;
+  const p = state.player;
+  if (recovery.inFlight || !recovery.wantsPlayback || !p.track) return;
   if (!isBrowserOnline()) {
     waitForNetworkRecovery();
     return;
   }
-  recovery.inFlight = true;
+  const request = new AbortController();
+  recovery.inFlight = request;
   const generation = playerRequestId;
-  const currentQueue = state.player.queue;
-  const currentIndex = state.player.queueIndex;
-  const folderScope = state.player.folderScope;
-  const workno = state.player.workno || currentTrack.workno;
-  const trackPos = getTrackPosition();
-  const mediaPos = trackPos + (currentTrack.start_seconds ?? 0);
-  const source = remoteTrackSource(currentTrack);
-
-  state.player.status = "正在刷新播放地址…";
+  const source = remoteTrackSource(p.track);
+  const path = `/api/works/${encodeURIComponent(p.workno)}/sync-tracks?source=${source}`;
+  p.status = "正在刷新播放地址…";
   renderPlayerOnly();
 
-  let targetQueue = null;
-  let targetIndex = currentIndex;
-  let targetPos = trackPos;
-  if (workno && source) {
-    try {
-      const refreshed = await api(`/api/works/${encodeURIComponent(workno)}/sync-tracks?source=${source}`, {
-        method: "POST",
-      });
-      if (generation === playerRequestId && Array.isArray(refreshed?.tracks) && refreshed.tracks.length > 0) {
-        const remapped = remapQueueAfterRefresh(
-          currentQueue,
-          currentIndex,
-          trackPos,
-          mediaPos,
-          refreshed,
-          currentTrack,
-          source,
-        );
-        targetQueue = { tracks: remapped.tracks, folderScope };
-        targetIndex = remapped.index;
-        targetPos = remapped.position;
-      }
-    } catch (_) {
-      // Fall back to reloading the existing stream URL if upstream refresh fails temporarily.
+  let refreshed;
+  try {
+    refreshed = await api(path, {
+      method: "POST",
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(PLAYER_REQUEST_TIMEOUT)]),
+    });
+  } catch (error) {
+    if (request.signal.aborted) return;
+    console.warn("刷新地址失败，将重试原音轨", error.name);
+  } finally {
+    if (recovery.inFlight === request) recovery.inFlight = null;
+  }
+  if (request.signal.aborted || generation !== playerRequestId || !recovery.wantsPlayback) return;
+  const position = getTrackPosition();
+  let next = { index: p.queueIndex, position, tracks: p.queue };
+  if (refreshed?.tracks?.length) {
+    next = remapQueueAfterRefresh({
+      queue: p.queue, index: p.queueIndex, position, playlist: p.playlist, refreshed,
+    });
+    if (!next) {
+      recovery.wantsPlayback = false;
+      p.status = "";
+      p.error = QUEUE_CHANGED;
+      renderPlayerOnly();
+      return;
     }
   }
-
-  recovery.inFlight = false;
-  if (generation !== playerRequestId || !recovery.wantsPlayback) return;
-
-  await playQueueIndex(targetIndex, targetPos, targetQueue, {
-    forceReload: true,
-    preservingRecovery: true,
-    fallbackError,
+  await playQueueIndex(next.index, next.position, { tracks: next.tracks }, {
+    forceReload: true, preservingRecovery: true, fallbackError,
   });
 }
 
@@ -575,7 +604,8 @@ async function resumeTrack() {
 }
 
 function buildHeartbeatPayload() {
-  if (!state.player.workno || !state.player.track) return null;
+  const p = state.player;
+  if (!p.workno || !p.track || p.privateQueue || p.incognito) return null;
   accumulateListened();
   const delta = Number(unsentListenedSec.toFixed(2));
   unsentListenedSec = 0;
@@ -585,11 +615,12 @@ function buildHeartbeatPayload() {
     position: Number(getTrackPosition().toFixed(2)),
     listened_delta: delta,
     track_duration: Number(getTrackDuration().toFixed(2)),
-    incognito: state.player.incognito,
-    queue: state.player.folderScope === null ? null : {
+    queue: p.folderScope === null && !p.playlist ? null : {
       track_ids: state.player.queue.map((t) => t.id),
       current_index: state.player.queueIndex,
-      folder_scope: state.player.folderScope,
+      folder_scope: p.folderScope ?? "",
+      playback_rate: p.playbackRate,
+      playlist: p.playlist,
     },
   };
 }
@@ -602,7 +633,17 @@ async function sendHeartbeat(useBeacon = false) {
     return;
   }
   try {
-    const res = await api("/api/history/heartbeat", { method: "POST", body: payload });
+    const res = await api("/api/history/heartbeat", {
+      method: "POST", body: payload, signal: AbortSignal.timeout(5000),
+    });
+    if (res?.recorded && state.detail?.workno === payload.workno &&
+        state.detail.tracks?.some((track) => track.id === payload.track_id)) {
+      state.detail.resume = {
+        track_id: payload.track_id, position: payload.position,
+        queue_ctx: JSON.stringify(payload.queue),
+      };
+      syncWorkResume();
+    }
     if (res && res.auto_advanced && state.detail && state.detail.workno === payload.workno) {
       state.detail.progress = res.progress;
       const progress = document.getElementById("state-progress");
@@ -612,7 +653,9 @@ async function sendHeartbeat(useBeacon = false) {
         progress.selectedOptions[0]?.setAttribute("selected", "");
       }
     }
-  } catch (_) {}
+  } catch (error) {
+    console.warn("保存收听进度失败", error.name);
+  }
 }
 
 function resetHeartbeatTimer() {
@@ -627,18 +670,24 @@ function resetHeartbeatTimer() {
 
 audio.addEventListener("play", () => {
   if (audio.paused) return;
+  recovery.internalPause = false;
   recovery.wantsPlayback = true;
   state.player.playing = true;
-  lastPlayTickMs = performance.now();
   renderPlayerOnly();
 });
 
 audio.addEventListener("playing", () => {
   if (audio.paused) return;
+  if (!lastPlayTickMs) lastPlayTickMs = performance.now();
   onPlaybackConfirmed();
+  updateActiveSubtitle();
+  syncPlayerDOMFast();
 });
 
 audio.addEventListener("waiting", () => {
+  accumulateListened();
+  lastPlayTickMs = 0;
+  clearTimeout(subtitleTimer);
   startStallWatchdog();
 });
 
@@ -647,13 +696,17 @@ audio.addEventListener("stalled", () => {
 });
 
 audio.addEventListener("pause", () => {
+  const internal = recovery.internalPause;
+  recovery.internalPause = false;
+  if (!audio.paused) return;
   clearRecoveryTimer("stallTimer");
   clearRecoveryTimer("stableTimer");
-  if (!recovery.internalPause && !audio.ended) {
+  clearTimeout(subtitleTimer);
+  if (!internal && !audio.ended) {
     recovery.wantsPlayback = false;
     cancelRecovery({ resetAttempts: true, clearStatus: true });
   }
-  if (!state.player.playing || !audio.paused) return;
+  if (!state.player.playing) return;
   accumulateListened();
   lastPlayTickMs = 0;
   state.player.playing = false;
@@ -661,8 +714,13 @@ audio.addEventListener("pause", () => {
   renderPlayerOnly();
 });
 
+audio.addEventListener("seeking", () => {
+  accumulateListened();
+  lastPlayTickMs = 0;
+});
+
 audio.addEventListener("seeked", () => {
-  if (state.player.playing) lastPlayTickMs = performance.now();
+  if (state.player.playing && !audio.paused) lastPlayTickMs = performance.now();
   state.player.currentTime = getTrackPosition();
   updateActiveSubtitle();
   sendHeartbeat(false);
@@ -683,6 +741,10 @@ audio.addEventListener("loadedmetadata", () => {
 });
 
 audio.addEventListener("timeupdate", async () => {
+  if (state.player.sleepDeadline && Date.now() >= state.player.sleepDeadline) {
+    finishSleepTimer();
+    return;
+  }
   state.player.currentTime = getTrackPosition();
   const duration = getTrackDuration();
   if (duration > 0) state.player.duration = duration;
@@ -712,15 +774,21 @@ audio.addEventListener("error", () => {
 
 async function advanceAfterTrack() {
   if (trackStopPromise) return;
-  if (state.player.queueIndex + 1 < state.player.queue.length) {
-    await playQueueIndex(state.player.queueIndex + 1, 0);
-  } else {
-    recovery.wantsPlayback = false;
-    cancelRecovery({ resetAttempts: true, clearStatus: true });
-    const stopped = stopCurrentTrack();
-    renderPlayerOnly();
-    await stopped;
+  const p = state.player;
+  const next = p.queue[p.queueIndex + 1];
+  const stopAtBoundary = p.sleepBoundary === "track" ||
+    (p.sleepBoundary === "work" && next?.workno !== p.workno);
+  if (!stopAtBoundary) {
+    if (!p.sleepBoundary && p.repeat === "one") return playQueueIndex(p.queueIndex, 0);
+    if (next) return playQueueIndex(p.queueIndex + 1, 0);
+    if (p.repeat === "all") return playQueueIndex(0, 0);
   }
+  p.sleepBoundary = "";
+  recovery.wantsPlayback = false;
+  cancelRecovery({ resetAttempts: true, clearStatus: true });
+  const stopped = stopCurrentTrack();
+  renderPlayerOnly();
+  await stopped;
 }
 
 window.addEventListener("offline", () => {
@@ -731,12 +799,18 @@ window.addEventListener("offline", () => {
   }
 });
 
-window.addEventListener("online", () => {
+function onNetworkAvailable() {
+  if (!isBrowserOnline()) return;
+  if (state.player.subtitleRetry && state.player.track && !recovery.waitingForNetwork) {
+    void loadSubtitles(state.player.track.id, playerRequestId);
+  }
   if (!recovery.waitingForNetwork || !recovery.wantsPlayback || !state.player.track) return;
   recovery.waitingForNetwork = false;
   recovery.attempts = 0;
-  executePlaybackRecovery();
-});
+  executePlaybackRecovery().catch(reportRequestError);
+}
+
+window.addEventListener("online", onNetworkAvailable);
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden" && state.player.track) {
@@ -751,16 +825,30 @@ window.addEventListener("pagehide", () => {
 });
 
 function updateActiveSubtitle() {
-  const t = state.player.currentTime;
-  const cues = state.player.cues || [];
-  let text = "";
-  for (let i = 0; i < cues.length; i++) {
-    if (t >= cues[i].start && t < cues[i].end) {
-      text = cues[i].text.replace(/\n/g, " / ");
+  const p = state.player;
+  const lines = [];
+  let boundary = Infinity;
+  clearTimeout(subtitleTimer);
+  for (const cue of p.cues) {
+    if (cue.start > p.currentTime) {
+      boundary = Math.min(boundary, cue.start);
       break;
     }
+    if (cue.end > p.currentTime) {
+      lines.push(cue.text);
+      boundary = Math.min(boundary, cue.end);
+    }
   }
-  state.player.activeSubtitle = text;
+  p.activeSubtitle = lines.join("\n");
+  // Browser timeupdate events can skip short cues completely at 2×.
+  if (p.playing && !audio.paused && Number.isFinite(boundary)) {
+    const delay = Math.ceil(1000 * (boundary - p.currentTime) / p.playbackRate);
+    subtitleTimer = setTimeout(() => {
+      p.currentTime = getTrackPosition();
+      updateActiveSubtitle();
+      syncPlayerDOMFast();
+    }, Math.max(16, delay));
+  }
 }
 
 function syncPlayerDOMFast() {
@@ -780,17 +868,60 @@ function syncPlayerDOMFast() {
     if (subEl.textContent !== text) subEl.textContent = text;
     subEl.hidden = !text;
   }
+  browserPlayer?.syncTime();
 }
 
-async function loadSubtitles(trackId, requestId) {
+function subtitleRetryDelay(error, attempt) {
+  const backoff = SUBTITLE_RETRY_DELAYS_MS[attempt];
+  if (!backoff || !isBrowserOnline()) return null;
+  if (error.retryAfter == null) return backoff;
+  const header = error.retryAfter.trim();
+  const wait = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+  return wait <= SUBTITLE_MAX_RETRY_MS ? Math.max(backoff, wait) : null;
+}
+
+async function loadSubtitles(trackId, requestId, attempt = 0) {
+  subtitleTransfer?.abort();
+  clearTimeout(subtitleTimer);
+  clearTimeout(subtitleRetryTimer);
+  const controller = new AbortController();
+  subtitleTransfer = controller;
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(PLAYER_REQUEST_TIMEOUT)]);
+  const p = state.player;
+  p.subtitleRetry = false;
+  p.subtitleFormat = "";
+  p.subtitleStatus = "正在加载字幕…";
   try {
-    const res = await api(`/api/subtitle/${trackId}`);
-    if (requestId === playerRequestId && res?.found && Array.isArray(res.cues)) {
-      state.player.cues = res.cues;
-      updateActiveSubtitle();
-      syncPlayerDOMFast();
+    const res = await api(`/api/subtitle/${trackId}`, { signal });
+    if (controller.signal.aborted || requestId !== playerRequestId) return;
+    p.cues = res.found && Array.isArray(res.cues)
+      ? res.cues.filter((cue) => typeof cue.text === "string" && cue.text.trim() &&
+          Number.isFinite(cue.start) && Number.isFinite(cue.end) && cue.end > cue.start)
+        .sort((a, b) => a.start - b.start)
+      : [];
+    p.subtitleFormat = res.format?.toUpperCase() ?? "";
+    p.subtitleStatus = res.found ? "" : "这首音轨没有字幕";
+    if (res.found && !p.cues.length) p.subtitleStatus = "字幕中没有可显示的时间轴";
+  } catch (error) {
+    if (controller.signal.aborted || requestId !== playerRequestId) return;
+    const transient = SUBTITLE_RETRY_STATUS.has(error.status) ||
+      error.name === "TypeError" || error.name === "TimeoutError";
+    const delay = transient ? subtitleRetryDelay(error, attempt) : null;
+    // A network change must not bypass upstream cooldowns.
+    p.subtitleRetry = transient && delay === null && error.retryAfter == null;
+    p.subtitleStatus = p.subtitleRetry ? "字幕暂不可用，联网后会重试" : "字幕加载失败，请稍后再试";
+    if (delay !== null) {
+      p.subtitleStatus = "字幕暂不可用，稍后重试…";
+      subtitleRetryTimer = setTimeout(() => {
+        if (requestId === playerRequestId && !controller.signal.aborted) {
+          void loadSubtitles(trackId, requestId, attempt + 1);
+        }
+      }, delay);
     }
-  } catch (_) {}
+  }
+  updateActiveSubtitle();
+  if (p.queueOpen) renderPlayerOnly();
+  syncPlayerDOMFast();
 }
 
 function stopCurrentTrack() {
@@ -867,11 +998,34 @@ function canReusePlaybackSource(prevTrack, nextTrack) {
   return audio.readyState > 0 && Boolean(hlsPlayer || audio.src);
 }
 
-async function resetPlayer() {
+function revokePlayerRecording() {
+  if (state.player.track) state.player.privateQueue = true;
+  unsentListenedSec = 0;
+  lastPlayTickMs = 0;
+  browserPlayer?.sync();
+}
+
+function syncPlaybackAge(age) {
+  const p = state.player;
+  if (!p.track) return;
+  if (!visibleLibraryWork(p.track, age)) {
+    document.getElementById("player-preview")?.close();
+    void resetPlayer({ keepPreferences: true }).catch(reportRequestError);
+    return;
+  }
+  p.queue = p.queue.filter((track) => visibleLibraryWork(track, age));
+  p.queueIndex = p.queue.indexOf(p.track);
+}
+
+async function resetPlayer({ keepPreferences = false } = {}) {
   ++playerRequestId;
+  subtitleTransfer?.abort();
+  clearTimeout(subtitleTimer);
+  clearTimeout(subtitleRetryTimer);
+  browserPlayer?.closeOverlay();
   recovery.wantsPlayback = false;
   cancelRecovery({ resetAttempts: true, clearStatus: true });
-  await stopCurrentTrack();
+  const stopped = stopCurrentTrack();
   clearPlaybackSource();
   pendingSeek = null;
   closePlayerOverlay(false);
@@ -887,12 +1041,35 @@ async function resetPlayer() {
     queueOpen: false,
     currentTime: 0,
     duration: 0,
-    incognito: false,
+    incognito: keepPreferences && state.player.incognito,
+    privateQueue: false,
+    playlist: false,
+    playbackRate: 1,
+    panel: "queue",
+    subtitleStatus: "",
+    subtitleFormat: "",
+    subtitleRetry: false,
     cues: [],
     activeSubtitle: "",
     status: "",
     error: "",
   });
+  browserPlayer?.sync();
+  await stopped;
+}
+
+function applyQueueSelection(p, track, nextQueue, preservingRecovery) {
+  if (p.panel === "chapters" && !track.chapters?.length) p.panel = "queue";
+  if (preservingRecovery) return;
+  if (p.sleepBoundary === "track" && p.track?.id !== track.id) p.sleepBoundary = "";
+  if (p.sleepBoundary === "work" && p.workno !== track.workno) p.sleepBoundary = "";
+  if (!nextQueue) return;
+  p.folderScope = nextQueue.folderScope;
+  p.playlist = Boolean(nextQueue.playlist);
+  // Only a new, explicit queue selection can resume recording.
+  p.privateQueue = p.incognito;
+  unsentListenedSec = 0;
+  if (nextQueue.playbackRate !== undefined) p.playbackRate = nextQueue.playbackRate;
 }
 
 async function playQueueIndex(
@@ -921,6 +1098,8 @@ async function playQueueIndex(
   if (!forceReload && canReusePlaybackSource(p.track, tr)) {
     // Capture outgoing segment history synchronously before updating track state.
     sendHeartbeat(false);
+    const advancing = !nextQueue && idx === p.queueIndex + 1;
+    applyQueueSelection(p, tr, nextQueue, preservingRecovery);
     Object.assign(p, {
       workno: tr.workno,
       workTitle: tr.workTitle,
@@ -933,8 +1112,7 @@ async function playQueueIndex(
       cues: [],
       activeSubtitle: "",
     });
-    if (nextQueue) p.folderScope = nextQueue.folderScope;
-    const isContinuousRollover = !audio.paused && !audio.ended && resumeSec === 0 &&
+    const isContinuousRollover = advancing && !audio.paused && !audio.ended && resumeSec === 0 &&
       audio.currentTime >= mediaStart &&
       audio.currentTime - mediaStart < SEGMENT_ROLLOVER_TOLERANCE_SECONDS;
     if (!isContinuousRollover) {
@@ -962,8 +1140,13 @@ async function playQueueIndex(
 
   await stopCurrentTrack();
   if (requestId !== playerRequestId) return;
+  if (state.browseQuery && !visibleLibraryWork(tr, playbackAge())) {
+    recovery.wantsPlayback = false;
+    throw new Error("音轨不符合当前分级");
+  }
 
   clearPlaybackSource();
+  applyQueueSelection(p, tr, nextQueue, preservingRecovery);
   Object.assign(p, {
     workno: tr.workno,
     workTitle: tr.workTitle,
@@ -977,7 +1160,6 @@ async function playQueueIndex(
     cues: [],
     activeSubtitle: "",
   });
-  if (nextQueue) p.folderScope = nextQueue.folderScope;
   pendingSeek = mediaStart > 0 ? mediaStart : null;
   const streamURL = `/api/stream/${tr.id}`;
   if (isHLSStream(tr) && !audio.canPlayType("application/vnd.apple.mpegurl")) {
@@ -987,21 +1169,30 @@ async function playQueueIndex(
       return;
     }
     hlsPlayer = new window.Hls(buildHlsConfig(mediaStart));
+    // Split chapters share an HLS instance but have different request IDs.
+    const stream = hlsPlayer;
     hlsPlayer.loadSource(streamURL);
     hlsPlayer.attachMedia(audio);
     let networkRecoveries = 0;
     let mediaRecoveries = 0;
-    let resumeOnHlsReady = false;
     const resumeAfterRecovery = () => {
-      if (!resumeOnHlsReady || requestId !== playerRequestId) return;
-      resumeOnHlsReady = false;
+      if (!recovery.resumeOnHlsReady || hlsPlayer !== stream) return;
+      recovery.resumeOnHlsReady = false;
       if (audio.paused) {
-        audio.play().catch(() => {});
+        audio.play().catch((error) => {
+          if (hlsPlayer !== stream || error.name === "AbortError") return;
+          if (error.name === "NotAllowedError") {
+            p.error = "浏览器已暂停自动续播，请点击播放";
+            renderPlayerOnly();
+            return;
+          }
+          schedulePlaybackRecovery("error");
+        });
       }
     };
     if (window.Hls.Events?.FRAG_BUFFERED) {
       hlsPlayer.on(window.Hls.Events.FRAG_BUFFERED, () => {
-        if (requestId === playerRequestId) networkRecoveries = 0;
+        if (hlsPlayer === stream) networkRecoveries = 0;
       });
     }
     if (window.Hls.Events?.MANIFEST_PARSED) {
@@ -1011,7 +1202,7 @@ async function playQueueIndex(
       hlsPlayer.on(window.Hls.Events.MEDIA_ATTACHED, resumeAfterRecovery);
     }
     hlsPlayer.on(window.Hls.Events.ERROR, (_event, data) => {
-      if (!data.fatal || requestId !== playerRequestId) return;
+      if (!data.fatal || hlsPlayer !== stream) return;
       const errorTypes = window.Hls.ErrorTypes;
       const errorDetails = window.Hls.ErrorDetails;
       const responseCode = Number(data.response?.code || 0);
@@ -1021,11 +1212,11 @@ async function playQueueIndex(
       if (data.type === errorTypes?.NETWORK_ERROR && !needsUpstreamRefresh && networkRecoveries < HLS_MAX_RECOVERIES) {
         networkRecoveries += 1;
         if (isManifestError && typeof hlsPlayer?.loadSource === "function") {
-          resumeOnHlsReady = true;
+          recovery.resumeOnHlsReady = recovery.wantsPlayback;
           if (hlsRecoveryTimer !== null) clearTimeout(hlsRecoveryTimer);
           hlsRecoveryTimer = setTimeout(() => {
             hlsRecoveryTimer = null;
-            if (requestId === playerRequestId && hlsPlayer) {
+            if (hlsPlayer === stream) {
               hlsPlayer.loadSource(streamURL);
             }
           }, HLS_MANIFEST_RETRY_DELAY_MS);
@@ -1038,7 +1229,7 @@ async function playQueueIndex(
       }
       if (data.type === errorTypes?.MEDIA_ERROR && mediaRecoveries < HLS_MAX_RECOVERIES && typeof hlsPlayer?.recoverMediaError === "function") {
         mediaRecoveries += 1;
-        resumeOnHlsReady = !audio.paused || p.playing;
+        recovery.resumeOnHlsReady = !audio.paused || p.playing;
         hlsPlayer.recoverMediaError();
         return;
       }
@@ -1064,20 +1255,118 @@ async function playQueueIndex(
   }
 }
 
-async function playSavedQueue(tracks, index) {
-  // The history API restores queues scoped to one work.
-  await playQueueIndex(index, 0, { tracks, folderScope: null });
+async function playSavedQueue(tracks, index, { playlist = false } = {}) {
+  await playQueueIndex(index, 0, { tracks, folderScope: null, playlist });
 }
 
+function pausePlayback() {
+  recovery.wantsPlayback = false;
+  recovery.resumeOnHlsReady = false;
+  cancelRecovery();
+  audio.pause();
+  renderPlayerOnly();
+}
+
+async function initPlayer(layout) {
+  const { createBrowserPlayer } = await import("./player.js");
+  const p = state.player;
+  // Some mobile browsers switch transports without an offline event.
+  const connection = navigator.connection;
+  let transport = connection?.type;
+  connection?.addEventListener("change", () => {
+    if (transport === connection.type) return;
+    transport = connection.type;
+    if (transport !== "none") onNetworkAvailable();
+  });
+  const skip = (delta) => {
+    const position = getTrackPosition() + delta;
+    seekTrack(p.duration > 0 ? Math.min(position, p.duration) : position);
+  };
+  browserPlayer = createBrowserPlayer({
+    player: p, audio, notify, render, userID: layout.dataset.userId,
+    actions: {
+      play: () => resumeTrack().catch(reportRequestError),
+      pause: pausePlayback,
+      stop: pausePlayback,
+      nexttrack: () => playQueueIndex(p.queueIndex + 1, 0).catch(reportRequestError),
+      previoustrack: () => playQueueIndex(p.queueIndex - 1, 0).catch(reportRequestError),
+      seekto: ({ seekTime }) => seekTrack(seekTime),
+      seekforward: ({ seekOffset }) => skip(seekOffset ?? SEEK_STEP_SECONDS),
+      seekbackward: ({ seekOffset }) => skip(-(seekOffset ?? SEEK_STEP_SECONDS)),
+    },
+  });
+}
+
+async function loadResumePlayer(region, age) {
+  try {
+    const history = await api(`/api/history/recent?limit=1&age=${encodeURIComponent(age)}`, {
+      signal: AbortSignal.timeout(PLAYER_REQUEST_TIMEOUT),
+    });
+    if (!region.isConnected || region.dataset.age !== age) return;
+    const entry = history.items?.[0];
+    if (!entry) return;
+    const speed = historyRate(historyQueue(entry));
+    const position = entry.position ? fmtSec(entry.position) : "00:00";
+    region.innerHTML = `<button type="button" class="player-resume" data-action="resume-recent"
+        data-entry="${esc(JSON.stringify(entry))}">
+      <img src="/api/cover/${encodeURIComponent(entry.workno)}" alt="" width="54" height="54">
+      <span><strong>接着听 · ${esc(entry.work_title)}</strong>
+        <small>${esc(entry.track_name)} · ${position} · ${speed}×</small></span>
+      ${icon("play")}
+    </button>`;
+  } catch (error) {
+    if (!region.isConnected || region.dataset.age !== age) return;
+    console.warn("读取最近播放失败", error.name);
+    region.innerHTML = '<button type="button" data-action="reload-resume">重新加载接着听</button>';
+  }
+}
+
+function syncPlayerPage() {
+  browserPlayer?.sync();
+  const region = document.getElementById("resume-player");
+  if (!region) return;
+  const age = playbackAge();
+  if (region.dataset.age === age) return;
+  region.dataset.age = age;
+  region.replaceChildren();
+  void loadResumePlayer(region, age);
+}
+
+let discovery;
+
 function startApp() {
+  initializeWorkspace().catch(reportRequestError);
+}
+
+async function initializeWorkspace() {
   applyTheme();
   const layout = document.querySelector(".layout");
   if (!layout) return;
-  setLibraryUser({ id: Number(layout.dataset.userId) });
+  systemLight.addEventListener("change", applyTheme);
+  const userId = Number(layout.dataset.userId);
+  setLibraryUser({ id: userId });
+  await initPlayer(layout);
   state.heartbeatIntervalSec = Number(layout.dataset.heartbeatInterval);
   resetHeartbeatTimer();
   syncPage();
   connectTaskSSE();
+
+  const ctx = {
+    state, userId, api, esc, icon, notify, render, renderWorkGrid, getFavorites,
+    openWorkDrawer, requestPage, copyDisplayedText, startPlayFromTree, revokePlayerRecording,
+  };
+  const modules = [
+    refreshMissingRatings(api).then((changed) => { if (changed) render(); }),
+    import("./calendar.js").then(({ initCalendar }) => initCalendar(ctx)),
+    import("./detail.js").then(({ initDetail }) => initDetail(ctx)),
+    import("./discovery.js").then(({ initDiscovery }) => {
+      discovery = initDiscovery(ctx);
+    }),
+    import("./personal.js").then(({ initPersonal }) => initPersonal(ctx)),
+  ];
+  for (const result of await Promise.allSettled(modules)) {
+    if (result.status === "rejected") reportRequestError(result.reason);
+  }
 
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (timezone && !document.cookie.split("; ").includes(`otoha_timezone=${timezone}`)) {
@@ -1102,26 +1391,31 @@ function connectTaskSSE() {
   sseSource = new EventSource("/api/tasks/events");
   let isInitial = true;
   sseSource.onmessage = (ev) => {
+    let snap;
     try {
-      const snap = JSON.parse(ev.data);
-      const previous = state.task;
-      state.task = snap;
-      updateTaskNotification(snap, previous, isInitial);
-      isInitial = false;
-      syncTaskIndicator();
-      if (state.tab === "settings" &&
-          (JSON.stringify(snap.asmr_sync) !== JSON.stringify(previous.asmr_sync) ||
-           JSON.stringify(snap.asmr18_preview) !== JSON.stringify(previous.asmr18_preview))) {
-        window.htmx.ajax("GET", "/ui/settings/task", {
-          source: "#asmrone-checkpoint",
-          target: "#asmrone-checkpoint",
-          swap: "innerHTML",
-        }).catch((error) => { if (error) reportRequestError(error); });
-      }
-      if (previous.running && !snap.running && state.tab === "works") {
-        refreshPage().catch(reportRequestError);
-      }
-    } catch (_) {}
+      snap = JSON.parse(ev.data);
+    } catch (error) {
+      if (error.name !== "SyntaxError") throw error;
+      console.warn("无法解析后台任务状态", error.name);
+      return;
+    }
+    const previous = state.task;
+    state.task = snap;
+    updateTaskNotification(snap, previous, isInitial);
+    isInitial = false;
+    syncTaskIndicator();
+    if (state.tab === "settings" &&
+        (JSON.stringify(snap.asmr_sync) !== JSON.stringify(previous.asmr_sync) ||
+         JSON.stringify(snap.asmr18_preview) !== JSON.stringify(previous.asmr18_preview))) {
+      window.htmx.ajax("GET", "/ui/settings/task", {
+        source: "#asmrone-checkpoint",
+        target: "#asmrone-checkpoint",
+        swap: "innerHTML",
+      }).catch((error) => { if (error) reportRequestError(error); });
+    }
+    if (previous.running && !snap.running && state.tab === "works") {
+      refreshPage().catch(reportRequestError);
+    }
   };
 }
 
@@ -1280,12 +1574,13 @@ function currentPageURL() {
   return location.pathname + location.search;
 }
 
-async function requestPage(url, { navigate = false, keepDrawer = false } = {}) {
+async function requestPage(url, { navigate = false, keepDrawer = false, catalog = "" } = {}) {
   await window.htmx.ajax("GET", url, {
     source: "#page-content",
     target: "#page-content",
     swap: "innerHTML",
     headers: {
+      "X-Otoha-Catalog": catalog,
       "X-Otoha-Navigate": navigate ? "1" : "0",
       "X-Otoha-Keep-Drawer": keepDrawer ? "1" : "0",
     },
@@ -1306,10 +1601,12 @@ function refreshWorks() {
 let swappedDrawerRequest = 0;
 let drawerResponseStatus;
 
-async function openWorkDrawer(workno, { edit = false, preserveInput = false, liveSource, liveCategory, cached = false, trackID } = {}) {
+async function openWorkDrawer(workno, { edit = false, preserveInput = false, liveSource, liveCategory, cached = false, trackID, age } = {}) {
   const requestId = ++drawerRequestId;
   drawerResponseStatus = undefined;
   const query = new URLSearchParams();
+  const ageMode = age ?? new URLSearchParams(state.browseQuery).get("age");
+  if (ageMode) query.set("age", ageMode);
   if (edit) query.set("edit", "1");
   if (liveSource) query.set("live_source", liveSource);
   if (liveCategory) query.set("live_category", liveCategory);
@@ -1504,6 +1801,7 @@ document.addEventListener("toggle", ({ target }) => {
 document.addEventListener("keydown", (e) => {
   if (e.defaultPrevented || e.isComposing) return;
   if (e.key === "Escape") {
+    if (document.getElementById("player-preview")?.open) return;
     if (closePlaylistPicker()) {
       e.preventDefault();
       render();
@@ -1515,6 +1813,13 @@ document.addEventListener("keydown", (e) => {
     }
     if (closeDropdown(true)) {
       e.preventDefault();
+      return;
+    }
+    const tools = document.querySelector(".drawer-tools[open]");
+    if (tools) {
+      e.preventDefault();
+      tools.open = false;
+      tools.querySelector("summary").focus();
       return;
     }
     if (closePlayerOverlay()) {
@@ -1535,7 +1840,83 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+function historyQueue(entry) {
+  if (!entry.queue_ctx) return {};
+  try {
+    return JSON.parse(entry.queue_ctx) ?? {};
+  } catch (error) {
+    console.warn("历史队列损坏，将仅恢复当前音轨", error.name);
+    return {};
+  }
+}
+
+function historyRate(snapshot) {
+  return PLAYBACK_RATES.includes(snapshot.playback_rate) ? snapshot.playback_rate : 1;
+}
+
+function workResumeTrack() {
+  const detail = state.detail;
+  if (!detail?.resume || detail.resume.position <= 0) return null;
+  return detail.tracks?.find((track) => track.id === detail.resume.track_id);
+}
+
+function syncWorkResume() {
+  const region = document.getElementById("resume-work");
+  if (!region) return;
+  const track = workResumeTrack();
+  if (!track) {
+    region.replaceChildren();
+    return;
+  }
+  const entry = state.detail.resume;
+  const speed = historyRate(historyQueue(entry));
+  region.innerHTML = `<button type="button" class="player-resume" data-action="resume-work">
+    ${icon("play")}
+    <span><strong>继续上次收听</strong><small>${esc(playerTrackName(track))}</small></span>
+    <small>${fmtSec(entry.position)} · ${speed}×</small>
+  </button>`;
+}
+
+function playbackAge() {
+  return new URLSearchParams(state.browseQuery).get("age") ?? "general";
+}
+
+async function playRestoredQueue(queue, index, position) {
+  const track = queue.tracks[index];
+  const source = remoteTrackSource(track);
+  if (!source) return playQueueIndex(index, position, queue);
+  const generation = playerRequestId;
+  const age = playbackAge();
+  const path = `/api/works/${encodeURIComponent(track.workno)}/sync-tracks?source=${source}`;
+  const refreshed = await api(path, {
+    method: "POST", signal: AbortSignal.timeout(PLAYER_REQUEST_TIMEOUT),
+  });
+  if (generation !== playerRequestId || age !== playbackAge()) return;
+  if (!refreshed.tracks?.length) throw new Error("当前音源没有可恢复的音轨");
+  const restored = remapQueueAfterRefresh({
+    queue: queue.tracks, index, position, playlist: queue.playlist, refreshed,
+  });
+  if (!restored) throw new Error(QUEUE_CHANGED);
+  await playQueueIndex(restored.index, restored.position, { ...queue, tracks: restored.tracks });
+}
+
 async function resumeFromHistory(entry) {
+  const saved = historyQueue(entry);
+  const playbackRate = historyRate(saved);
+  if (saved.playlist && Number.isSafeInteger(entry.id)) {
+    const requestId = playerRequestId;
+    const age = playbackAge();
+    const { tracks } = await api(`/api/history/${entry.id}/queue?age=${encodeURIComponent(age)}`, {
+      signal: AbortSignal.timeout(PLAYER_REQUEST_TIMEOUT),
+    });
+    if (requestId !== playerRequestId || playbackAge() !== age) return;
+    const idx = tracks.findIndex((track) => track.id === entry.track_id);
+    if (idx < 0) throw new Error("上次的音轨已移除或不符合当前分级");
+    await playRestoredQueue({
+      tracks, folderScope: null, playlist: true, playbackRate,
+    }, idx, entry.position);
+    return;
+  }
   const det = await openWorkDrawer(entry.workno, { trackID: entry.track_id });
   if (!det) return;
 
@@ -1554,17 +1935,12 @@ async function resumeFromHistory(entry) {
   let queue = [];
   let folderScope = "";
 
-  if (entry.queue_ctx) {
-    try {
-      const parsed = JSON.parse(entry.queue_ctx);
-      if (Array.isArray(parsed.track_ids) && parsed.track_ids.length > 0) {
-        queue = parsed.track_ids.flatMap((id) => {
-          const track = trackById.get(id);
-          return track ? [track] : segmentsBySource.get(id) ?? [];
-        });
-        folderScope = parsed.folder_scope || "";
-      }
-    } catch (_) {}
+  if (Array.isArray(saved.track_ids)) {
+    queue = saved.track_ids.flatMap((id) => {
+      const track = trackById.get(id);
+      return track ? [track] : segmentsBySource.get(id) ?? [];
+    });
+    folderScope = saved.folder_scope ?? "";
   }
   let idx = queue.findIndex((track) => track.id === trackId);
   if (idx < 0) {
@@ -1573,27 +1949,32 @@ async function resumeFromHistory(entry) {
     idx = queue.findIndex((track) => track.id === trackId);
   }
   if (queue.length > 0) {
-    await playQueueIndex(Math.max(0, idx), idx < 0 ? 0 : resumePosition, {
+    await playRestoredQueue({
       tracks: withWorkContext(queue, det),
       folderScope,
-    });
+      playbackRate,
+    }, Math.max(0, idx), idx < 0 ? 0 : resumePosition);
   } else {
     render();
   }
 }
 
 function withWorkContext(tracks, work) {
+  const tags = (work.tags ?? []).map(({ name }) => name);
   return tracks.map((track) => ({
     ...track,
     workno: work.workno,
     workTitle: work.title,
     workVas: work.vas || [],
+    workCircle: work.circle_name,
+    workTags: tags,
+    age_category: work.age_category,
     live_source: work.live_source,
     live_category: work.live_category,
   }));
 }
 
-async function startPlayFromTree(trackId, parentFolderRel) {
+async function startPlayFromTree(trackId, parentFolderRel, position, playbackRate) {
   if (!state.detail || !state.detail.tracks) return;
   const all = state.detail.tracks;
   const scoped = all.filter((t) => {
@@ -1605,9 +1986,10 @@ async function startPlayFromTree(trackId, parentFolderRel) {
   const queue = scoped.length > 0 ? scoped : all;
   const idx = queue.findIndex((t) => t.id === trackId);
   if (idx < 0) return;
-  await playQueueIndex(idx, queue[idx].play_position > 2 ? queue[idx].play_position : 0, {
+  await playQueueIndex(idx, position ?? (queue[idx].play_position > 2 ? queue[idx].play_position : 0), {
     tracks: withWorkContext(queue, state.detail),
     folderScope: parentFolderRel,
+    playbackRate,
   });
 }
 
@@ -1623,11 +2005,11 @@ function renderEmptyState(glyph, title, hint, action = "") {
   return `<div class="empty-state">${icon(glyph)}<h2>${title}</h2><p>${hint}</p>${action}</div>`;
 }
 
-function renderFavoriteButton(workno, className = "icon-button") {
+function renderFavoriteButton(workno, className = "icon-button", work) {
   const saved = isFavorite(workno);
   const label = saved ? "取消收藏" : "收藏作品";
   return `<button class="${className}${saved ? " active" : ""}" data-action="toggle-favorite"
-    data-workno="${esc(workno)}" aria-label="${label}" aria-pressed="${saved}" title="${label}">${icon("heart")}</button>`;
+    data-workno="${esc(workno)}" ${work ? `data-work="${esc(JSON.stringify(work))}"` : ""} aria-label="${label}" aria-pressed="${saved}" title="${label}">${icon("heart")}</button>`;
 }
 
 const DLSITE_ORIGIN = "https://www.dlsite.com";
@@ -1683,7 +2065,7 @@ function renderWorkGrid(works) {
       const workno = esc(work.workno);
       const creators = [...new Set([work.circle_name, ...(work.vas || [])].filter(Boolean))].join(" · ");
       const tags = (work.tags || []).slice(0, 2);
-      return `<article class="work-card${state.selectedWorkno === work.workno ? " selected" : ""}">
+      return `<article data-work-card="${workno}" class="work-card${state.selectedWorkno === work.workno ? " selected" : ""}">
         <button class="work-card-open" data-action="open-work" data-workno="${workno}"${liveWorkAttributes(work)} aria-label="查看 ${esc(work.title)}">
           <span class="work-cover">
             ${icon("headphones")}
@@ -1699,20 +2081,54 @@ function renderWorkGrid(works) {
             ${tags.length ? `<span class="work-card-tags">${tags.map((tag) => `<span class="tag-pill">${esc(tag.name)}</span>`).join("")}</span>` : ""}
           </span>
         </button>
-        ${renderFavoriteButton(work.workno, "icon-button card-favorite")}
+        ${renderFavoriteButton(work.workno, "icon-button card-favorite", work)}
         ${renderDLsiteLink(work, "card-dlsite")}
+        ${work.live_source ? `<button type="button" class="card-credits icon-button"
+          data-action="work-credits" data-workno="${workno}"${liveWorkAttributes(work)}
+          aria-label="查看创作者和系列" title="查看创作者和系列">${icon("users")}</button>` : ""}
       </article>`;
     }).join("")}
   </div>`;
 }
 
 function renderFavoritesTab() {
-  const favorites = getFavorites();
-  return `${renderPageHeading("我的收藏", favorites.length)}
-    ${favorites.length
-      ? renderWorkGrid(favorites)
-      : renderEmptyState("heart", "还没有收藏", "点击作品卡片或播放器上的心形图标即可收藏。",
-          '<a class="primary button-link" href="/" hx-boost="true" hx-target="#page-content" hx-swap="innerHTML">浏览作品</a>')}`;
+  const params = new URLSearchParams(location.search);
+  const order = params.get("release_order");
+  const { works, total, page, count } = favoritePage(
+    getFavorites(), playbackAge(), order, Number(params.get("page")), state.favoriteFilter,
+  );
+  const controls = `
+    <a class="button-link" href="/calendar?section=follows&amp;age=${esc(playbackAge())}" hx-boost="true" hx-target="#page-content">关注</a>
+    <a class="button-link" href="/calendar?section=bookmarks&amp;age=${esc(playbackAge())}" hx-boost="true" hx-target="#page-content">预告收藏</a>
+    <select id="favorite-order" aria-label="收藏排序">
+      <option value="">最近收藏</option>
+      <option value="desc" ${order === "desc" ? "selected" : ""}>最新发售</option>
+      <option value="asc" ${order === "asc" ? "selected" : ""}>最早发售</option>
+    </select>`;
+  const pager = count > 1 ? `<nav class="pagination" aria-label="收藏页码">
+    <button data-favorite-page="${page - 1}" ${page === 1 ? "disabled" : ""}>上一页</button>
+    <form id="favorite-jump"><input aria-label="跳转页码" type="number" required min="1" max="${count}" value="${page}" name="page"/> / ${count}
+      <button>跳转</button></form>
+    <button data-favorite-page="${page + 1}" ${page === count ? "disabled" : ""}>下一页</button>
+  </nav>` : "";
+  const filter = state.favoriteFilter;
+  const heading = renderPageHeading("我的收藏", total, controls);
+  if (!filter && !total) {
+    if (getFavorites().length) {
+      return heading + renderEmptyState("heart", "当前分级下没有收藏", "可以在个人偏好中更改分级设置。");
+    }
+    return heading + renderEmptyState("heart", "还没有收藏", "点击作品卡片或播放器上的心形图标即可收藏。",
+      '<a class="primary button-link" href="/" hx-boost="true" hx-target="#page-content" hx-swap="innerHTML">浏览作品</a>');
+  }
+  const search = `<form id="favorite-filter" class="local-filter">
+    <input type="search" name="keyword" aria-label="筛选收藏" value="${esc(filter)}"
+      placeholder="筛选标题、编号、社团、声优或标签"/>
+    <button type="submit">筛选</button>
+    ${filter ? '<button type="button" data-action="clear-favorite-filter">清空</button>' : ""}
+  </form>`;
+  const results = works.length ? renderWorkGrid(works) + pager
+    : renderEmptyState("search", "没有符合条件的收藏", "换个关键词或清空筛选。");
+  return heading + search + results;
 }
 
 function renderPlayerButton(action, glyph, label, attrs = "", className = "") {
@@ -1745,42 +2161,112 @@ async function copyDisplayedText(text) {
   window.prompt("当前浏览器无法自动复制，请手动复制以下内容。", text);
 }
 
+function renderPlayerInfo(p) {
+  if (!p.track) return '<p class="queue-empty">尚未选择音轨</p>';
+  const track = p.track;
+  const source = remoteTrackSource(track);
+  const sourceName = { asmrone: "ASMR.one", asmr18: "ASMR18" }[source] ?? "本地";
+  const format = track.rel_path?.match(/\.(mp3|wav|flac|m4a|aac|ogg|opus|webm|wma|alac|aiff)$/i);
+  const duration = p.queue.every(({ duration }) => duration > 0)
+    ? p.queue.reduce((total, track) => total + track.duration, 0) : 0;
+  const fields = [
+    ["音源", `${sourceName} · ${p.workno}`],
+    ["版本", normalizeRelPath(track.rel_path).split("/").slice(0, -1).join(" / ")],
+    ["格式", isHLSStream(track) ? "HLS" : format?.[1].toUpperCase()],
+    ["时长", p.duration > 0 ? fmtSec(p.duration) : ""],
+    ["队列", `${p.queueIndex + 1} / ${p.queue.length}${duration ? " · " + fmtSec(duration) : ""}`],
+    ["字幕", p.subtitleFormat],
+    ["分级", ["未分级", "全年龄", "R15", "R18"][track.age_category]],
+  ];
+  const facet = (kind, label) =>
+    `<button type="button" data-action="filter-${kind}" data-val="${esc(label)}">${esc(label)}</button>`;
+  return `<section class="player-now">
+    <button type="button" data-action="player-art" class="player-record" aria-label="预览封面">
+      <img src="/api/cover/${encodeURIComponent(p.workno)}" alt="" class="${p.playing ? "spinning" : ""}">
+    </button>
+    <div id="player-meter" aria-hidden="true" hidden></div>
+    <h3>${esc(playerTrackName(track))}</h3>
+    <p>${esc(p.workTitle)}</p>
+    <div class="player-meta-links">
+      ${track.workCircle ? facet("circle", track.workCircle) : ""}
+      ${p.workVas.map((label) => facet("va", label)).join("")}
+      ${(track.workTags ?? []).map((label) => facet("tag", label)).join("")}
+    </div>
+    <dl>${fields.filter(([, value]) => value).map(([label, value]) =>
+      `<dt>${label}</dt><dd>${esc(value)}</dd>`).join("")}</dl>
+    <div class="player-meta-links">
+      <button type="button" data-action="player-library-add">添加音轨到列表</button>
+      <button type="button" data-action="player-work-add">添加作品到列表</button>
+    </div>
+  </section>`;
+}
+
+function renderPlayerTimeline(p) {
+  if (p.panel === "chapters") {
+    return (p.track?.chapters ?? []).map(({ start, title }) =>
+      `<button type="button" class="player-line" data-action="player-chapter" data-start="${Number(start)}">
+        <time>${start ? fmtSec(start) : "00:00"}</time><span>${esc(title)}</span>
+      </button>`).join("");
+  }
+  return `<div class="player-subtitle-tools">
+      <button type="button" data-action="toggle-player-subtitles" aria-pressed="${p.showSubtitles}">页内悬浮</button>
+      <button type="button" data-action="player-pip">跨应用字幕</button>
+    </div>
+    ${p.subtitleStatus ? `<p class="queue-empty">${esc(p.subtitleStatus)}</p>` : ""}
+    ${p.cues.map((cue, index) =>
+      `<button type="button" class="player-line" data-action="player-cue" data-index="${index}">
+        <time>${cue.start ? fmtSec(cue.start) : "00:00"}</time><span>${esc(cue.text)}</span>
+      </button>`).join("")}`;
+}
+
+function renderQueueItems(p) {
+  if (p.panel === "info") return renderPlayerInfo(p);
+  if (p.panel !== "queue") return renderPlayerTimeline(p);
+  if (!p.queue.length) return '<p class="queue-empty">队列为空</p>';
+  return p.queue.map((track, index) => `
+    <div class="queue-track-row">
+      <button type="button" class="queue-track ${index === p.queueIndex ? "active" : ""}" data-action="player-queue-track" data-index="${index}" ${index === p.queueIndex ? 'aria-current="true"' : ""}>
+        <span class="queue-track-index">${index === p.queueIndex && p.playing ? icon("play") : index + 1}</span>
+        <span class="queue-track-meta">
+          <strong>${esc(playerTrackName(track))}</strong>
+          <span>${esc(track.workTitle)}</span>
+        </span>
+        <span class="queue-duration">${fmtSec(track.duration)}</span>
+      </button>
+      ${renderTrackCopyButton(track, `queue-${index}`)}
+    </div>
+  `).join("");
+}
+
 function renderQueueDrawer() {
   const p = state.player;
-  const chapters = p.track?.chapters || [];
+  const panels = { queue: "队列", info: "正在播放", subtitles: "字幕" };
+  if (p.track?.chapters?.length) panels.chapters = "章节";
   const visibility = `aria-hidden="${!p.queueOpen}"${p.queueOpen ? "" : " inert"}`;
   return `
     <button type="button" id="queue-scrim" class="queue-scrim" tabindex="-1" aria-label="关闭播放队列"
       data-action="toggle-queue" data-overlay="scrim" ${visibility}></button>
     <aside class="queue-drawer" id="player-queue" aria-labelledby="queue-title" ${visibility}>
       <header class="queue-header">
-        <div><h2 id="queue-title">播放队列</h2><span>${p.queue.length} 首音轨</span></div>
+        <div><h2 id="queue-title">${panels[p.panel]}</h2>
+          <span>${p.queue.length} 首音轨${p.privateQueue ? " · 无痕" : ""}</span>
+        </div>
         ${renderPlayerButton("toggle-queue", "close", "关闭队列", 'id="queue-close"')}
       </header>
-      <div class="queue-items">
-        ${p.queue.length ? p.queue.map((track, index) => `
-          <div class="queue-track-row">
-            <button type="button" class="queue-track ${index === p.queueIndex ? "active" : ""}" data-action="player-queue-track" data-index="${index}" ${index === p.queueIndex ? 'aria-current="true"' : ""}>
-              <span class="queue-track-index">${index === p.queueIndex && p.playing ? icon("play") : index + 1}</span>
-              <span class="queue-track-meta">
-                <strong>${esc(playerTrackName(track))}</strong>
-                <span>${esc(track.workTitle)}</span>
-              </span>
-              <span class="queue-duration">${fmtSec(track.duration)}</span>
-            </button>
-            ${renderTrackCopyButton(track, `queue-${index}`)}
-          </div>
-        `).join("") : '<p class="queue-empty">队列为空</p>'}
-      </div>
+      <nav class="player-panels" aria-label="播放选项">
+        ${Object.entries(panels).map(([panel, label]) =>
+          `<button type="button" data-action="player-panel" data-panel="${panel}" aria-pressed="${p.panel === panel}">${label}</button>`).join("")}
+      </nav>
+      <div class="queue-items">${renderQueueItems(p)}</div>
+      ${p.error && isRemoteTrack(p.track) ? '<button type="button" data-action="player-refresh">刷新地址并重试</button>' : ""}
+      ${p.subtitleRetry ? '<button type="button" data-action="retry-subtitles">重试字幕</button>' : ""}
       <div class="queue-preferences">
-        ${chapters.length ? `
-          <select id="player-chapter" aria-label="跳转章节">
-            <option value="">跳转章节</option>
-            ${chapters.map(({ start, title }) => `<option value="${Number(start)}">${esc(title)} · ${start === 0 ? "00:00" : fmtSec(start)}</option>`).join("")}
-          </select>
-        ` : ""}
         <select id="player-rate" aria-label="播放速度">
-          ${[0.75, 1, 1.25, 1.5, 2].map((rate) => `<option value="${rate}" ${p.playbackRate === rate ? "selected" : ""}>${rate}×</option>`).join("")}
+          ${PLAYBACK_RATES.map((rate) => `<option value="${rate}" ${p.playbackRate === rate ? "selected" : ""}>${rate}×</option>`).join("")}
+        </select>
+        <select id="player-repeat" aria-label="循环模式">
+          ${Object.entries(REPEAT_LABELS).map(([key, label]) =>
+            `<option value="${key}" ${p.repeat === key ? "selected" : ""}>${label}</option>`).join("")}
         </select>
         <button type="button" class="${p.incognito ? "active" : ""}" data-action="toggle-incognito" aria-pressed="${p.incognito}" title="无痕收听时不记录历史或进度">无痕收听</button>
       </div>
@@ -1789,15 +2275,19 @@ function renderQueueDrawer() {
 }
 
 function renderSleepChoices() {
-  const deadline = state.player.sleepDeadline;
+  const { sleepDeadline: deadline, sleepBoundary, track } = state.player;
   const time = deadline ? new Date(deadline).toLocaleTimeString("zh-CN", {
     hour: "2-digit",
     minute: "2-digit",
   }) : "";
+  const boundaries = { track: "播完当前音轨停止", work: "播完当前作品停止" };
+  const label = deadline ? `将在 ${time} 暂停` : "睡眠定时";
   return `
-    <strong>${deadline ? `将在 ${time} 暂停` : "睡眠定时"}</strong>
+    <strong>${boundaries[sleepBoundary] ?? label}</strong>
     ${[5, 15, 30, 60].map((minutes) => `<button type="button" data-action="set-sleep-timer" data-minutes="${minutes}">${minutes} 分钟</button>`).join("")}
-    ${deadline ? '<button type="button" data-action="set-sleep-timer" data-minutes="0">取消定时</button>' : ""}
+    ${Object.entries(boundaries).map(([key, text]) =>
+      `<button type="button" data-action="set-sleep-timer" data-boundary="${key}" ${track ? "" : "disabled"}>${text}</button>`).join("")}
+    ${deadline || sleepBoundary ? '<button type="button" data-action="set-sleep-timer" data-minutes="0">取消定时</button>' : ""}
   `;
 }
 
@@ -1814,22 +2304,21 @@ function setSleepMenuOpen(open, restoreFocus = true) {
   menu.setAttribute("aria-hidden", String(!open));
 }
 
-function setSleepTimer(minutes) {
+function setSleepTimer(minutes, boundary = "") {
   const p = state.player;
   clearTimeout(sleepTimer);
   sleepTimer = null;
   p.sleepDeadline = 0;
+  p.sleepBoundary = boundary;
   if (minutes === 0) return;
   const delay = minutes * 60_000;
   p.sleepDeadline = Date.now() + delay;
-  sleepTimer = setTimeout(() => {
-    sleepTimer = null;
-    p.sleepDeadline = 0;
-    recovery.wantsPlayback = false;
-    cancelRecovery({ resetAttempts: true, clearStatus: true });
-    audio.pause();
-    renderPlayerOnly();
-  }, delay);
+  sleepTimer = setTimeout(finishSleepTimer, delay);
+}
+
+function finishSleepTimer() {
+  setSleepTimer(0);
+  pausePlayback();
 }
 
 function setQueueOpen(open, restoreFocus = true) {
@@ -1850,6 +2339,31 @@ function setQueueOpen(open, restoreFocus = true) {
     surface.setAttribute("aria-hidden", String(!open));
   }
   if (open) document.getElementById("queue-close")?.focus({ preventScroll: true });
+  browserPlayer?.sync();
+}
+
+function selectPlayerPanel(panel) {
+  if (state.playerCollapsed) togglePlayerCollapse();
+  setSleepMenuOpen(false, false);
+  state.player.panel = panel;
+  const list = document.querySelector("#player-queue .queue-items");
+  if (list) list.scrollTop = 0;
+  renderPlayerOnly();
+  if (!state.player.queueOpen) setQueueOpen(true);
+  document.querySelector('#player-queue [data-panel][aria-pressed="true"]')?.focus();
+}
+
+function previewPlayerCover(workno) {
+  const dialog = document.createElement("dialog");
+  dialog.id = "player-preview";
+  dialog.setAttribute("aria-label", "作品封面");
+  dialog.innerHTML = `<button type="button" aria-label="关闭预览">
+    <img alt="作品封面" src="/api/cover/${encodeURIComponent(workno)}">
+  </button>`;
+  dialog.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 function closePlayerOverlay(restoreFocus = true) {
@@ -1883,6 +2397,7 @@ function togglePlayerCollapse() {
 
 function renderPlayerHTML() {
   const p = state.player;
+  const canPause = p.playing || (recovery.wantsPlayback && p.status);
   const collapsed = state.playerCollapsed;
   const title = p.track ? playerTrackName(p.track) : "尚未播放";
   const dockTitle = p.track ? p.workTitle || p.workno || title : title;
@@ -1890,8 +2405,10 @@ function renderPlayerHTML() {
     ? `<img src="/api/cover/${encodeURIComponent(p.workno)}" alt="" />`
     : icon("headphones");
   const trackAttr = p.track ? ` data-track-id="${esc(p.track.id)}"` : "";
+  const liveAttrs = p.track?.live_source === "asmr18" && !p.track.live_category
+    ? "" : liveWorkAttributes(p.track);
   const workDetailsAttrs = p.workno
-    ? `data-action="open-work" data-workno="${esc(p.workno)}"${liveWorkAttributes(p.track)}${trackAttr} data-live-cached="1" aria-controls="drawer-region" title="查看作品详情"`
+    ? `data-action="open-work" data-workno="${esc(p.workno)}"${liveAttrs}${trackAttr} data-live-cached="1" aria-controls="drawer-region" title="查看作品详情"`
     : "disabled";
   const credit = p.workVas.join(" / ") || p.workTitle;
   const subtitle = p.error || p.status || (p.showSubtitles ? p.activeSubtitle : "");
@@ -1906,7 +2423,7 @@ function renderPlayerHTML() {
           <button type="button" class="player-work-details" ${workDetailsAttrs}>
             <span class="player-cover">${cover}</span>
             <span class="player-track-meta">
-              <span class="player-track-title" title="${esc(title)}">${esc(title)}</span>
+              <span class="player-track-title" title="${esc(title)}"><span>${esc(title)}</span></span>
               ${credit ? `<span class="player-work-sub" title="${esc(credit)}">${esc(credit)}</span>` : ""}
             </span>
           </button>
@@ -1918,7 +2435,7 @@ function renderPlayerHTML() {
         <div class="player-center">
           <div class="player-controls">
             ${renderPlayerButton("player-prev", "previous", "上一首", p.queueIndex <= 0 ? "disabled" : "")}
-            ${renderPlayerButton("player-toggle", p.playing ? "pause" : "play", p.playing ? "暂停" : "播放", p.track ? "" : "disabled", "player-play")}
+            ${renderPlayerButton("player-toggle", canPause ? "pause" : "play", canPause ? "暂停" : "播放", p.track ? "" : "disabled", "player-play")}
             ${renderPlayerButton("player-next", "next", "下一首", p.queueIndex + 1 >= p.queue.length ? "disabled" : "")}
           </div>
           <div class="player-seek-row">
@@ -1933,8 +2450,9 @@ function renderPlayerHTML() {
         </div>
 
         <div class="player-tools">
-          ${renderPlayerButton("toggle-player-subtitles", "captions", "字幕", `aria-pressed="${p.showSubtitles}"`)}
-          ${renderPlayerButton("toggle-sleep-menu", "timer", "睡眠定时", `id="player-timer-trigger" aria-expanded="${p.sleepMenuOpen}" aria-controls="player-timer-menu"`, p.sleepDeadline ? "active" : "")}
+          ${p.incognito || p.privateQueue ? '<span class="player-private">无痕</span>' : ""}
+          ${renderPlayerButton("player-panel", "captions", "字幕时间轴", 'data-panel="subtitles"')}
+          ${renderPlayerButton("toggle-sleep-menu", "timer", "睡眠定时", `id="player-timer-trigger" aria-expanded="${p.sleepMenuOpen}" aria-controls="player-timer-menu"`, p.sleepDeadline || p.sleepBoundary ? "active" : "")}
           ${renderPlayerButton("toggle-queue", "queue", "播放队列", `aria-expanded="${p.queueOpen}" aria-controls="player-queue"`)}
           <div class="player-volume">
             ${renderPlayerButton("toggle-mute", muted ? "volume-off" : "volume", muted ? "取消静音" : "静音", `aria-pressed="${muted}"`)}
@@ -1958,12 +2476,13 @@ function renderPlayerHTML() {
           </span>
         </button>
         ${renderTrackCopyButton(p.track, "dock")}
-        ${renderPlayerButton("player-toggle", p.playing ? "pause" : "play", p.playing ? "暂停" : "播放",
+        ${renderPlayerButton("player-toggle", canPause ? "pause" : "play", canPause ? "暂停" : "播放",
           `id="player-dock-toggle" ${p.track ? "" : "disabled"}`, "player-dock-toggle")}
         ${renderPlayerButton("toggle-player-collapse", "chevron-up", "展开播放栏",
           'id="player-expand" aria-controls="player-bar" aria-expanded="false"', "player-dock-expand")}
       </aside>
-      <div id="player-sub" class="subtitle-line" role="status" ${subtitle ? "" : "hidden"}>${esc(subtitle)}</div>
+      <button type="button" id="player-sub" class="subtitle-line" data-action="player-caption"
+        title="点击查看时间轴，拖动调整位置" aria-live="polite" ${subtitle ? "" : "hidden"}>${esc(subtitle)}</button>
       ${renderQueueDrawer()}
     </div>
   `;
@@ -1995,6 +2514,7 @@ function renderPlayerOnly() {
   enhanceDropdowns(existing, icon("chevron-down"));
   const queue = existing.querySelector(".queue-items");
   if (queue && queueScrollTop !== undefined) queue.scrollTop = queueScrollTop;
+  browserPlayer?.sync();
   restoreButtonFocus(existing, focusedButton);
   if (focusedField) document.getElementById(focusedField)?.focus({ preventScroll: true });
 }
@@ -2082,10 +2602,15 @@ function restoreDrawerInputs(inputs) {
 }
 
 function applyTheme() {
-  document.documentElement.dataset.theme = state.theme;
+  const isDark = state.theme === "system" ? !systemLight.matches : state.theme === "dark";
+  document.documentElement.dataset.theme = isDark ? "dark" : "light";
+  const preference = document.getElementById("personal-theme");
+  if (preference && preference.value !== state.theme) {
+    preference.value = state.theme;
+    preference.dispatchEvent(new Event("change"));
+  }
   const toggle = document.querySelector(".theme-toggle");
   if (!toggle) return;
-  const isDark = state.theme === "dark";
   const label = isDark ? "切换到浅色主题" : "切换到深色主题";
   toggle.setAttribute("aria-label", label);
   toggle.title = label;
@@ -2133,8 +2658,15 @@ function syncPage() {
 }
 
 function syncNavigation(page) {
+  const oldAge = playbackAge();
   state.tab = page.dataset.pageTab;
+  if (state.tab !== "favorites") state.favoriteFilter = "";
   state.browseQuery = page.dataset.browseQuery;
+  const age = playbackAge();
+  if (age !== oldAge) {
+    syncPlaybackAge(age);
+    if (state.detail && !visibleLibraryWork(state.detail, age)) closeWorkDrawer();
+  }
   document.querySelector(".main-pane").dataset.page = state.tab;
   if (state.tab === "works" && new URLSearchParams(location.search).has("view")) {
     const view = page.dataset.view;
@@ -2166,7 +2698,7 @@ function renderBrowserLibrary() {
   const warning = isLibraryPersistent() ? "" : '<p class="banner-warn" role="status">浏览器存储不可用。收藏和播放列表仅保留在本次会话中。</p>';
   const html = warning + (state.tab === "favorites"
     ? renderFavoritesTab()
-    : renderPageHeading("播放列表") + renderPlaylists(esc, icon));
+    : renderPageHeading("播放列表") + renderPlaylists(esc, icon, playbackAge()));
   if (region === libraryRegion) {
     syncPlaylistForms(region);
     if (html === libraryHTML) return;
@@ -2240,6 +2772,8 @@ function render() {
     bindPlayerInputs();
     enhanceDropdowns(player, icon("chevron-down"));
   }
+  syncPlayerPage();
+  discovery?.sync();
   applyTheme();
   syncSidebarPresentation();
   syncTaskIndicator();
@@ -2332,6 +2866,7 @@ function afterDrawerSwap(target) {
   swappedDrawerRequest = requestId;
   state.detail = JSON.parse(drawer.dataset.detail);
   state.selectedWorkno = state.detail.workno;
+  syncWorkResume();
   syncDrawerMotion(pose);
   const editor = document.getElementById("drawer-metadata-editor");
   const hadOpenEditor = pose?.workno === drawer.dataset.workno && pose.editorOpen;
@@ -2355,10 +2890,11 @@ document.addEventListener("htmx:configRequest", ({ detail }) => {
   const control = detail.triggeringEvent?.target?.name;
   const { parameters } = detail;
   if (control === "source") {
-    for (const name of [...catalogFacetNames, "category", "facet_label", "storage_id", "subtitle_only"]) {
+    for (const name of [...catalogFacetNames, "extra_tag", "series", "series_name", "series_section", "category", "facet_label", "storage_id", "subtitle_only"]) {
       delete parameters[name];
     }
   } else if (catalogFacetNames.includes(control)) {
+    if (control === "tag") delete parameters.extra_tag;
     delete parameters.facet_label;
   }
 });
@@ -2376,6 +2912,10 @@ document.addEventListener("htmx:beforeSwap", ({ detail }) => {
   if (detail.target.id !== "page-content" || !detail.shouldSwap) return;
   searchSuggestions?.close();
   const { elt, headers, verb } = detail.requestConfig;
+  if (verb === "delete" && /^\/ui\/history(?:\?|$)/.test(elt?.getAttribute("hx-delete"))) {
+    revokePlayerRecording();
+    if (elt.hasAttribute("data-clear-history")) discovery?.clearHistory();
+  }
   const navigate = headers["X-Otoha-Navigate"] === "1" ||
     (elt !== detail.target && verb === "get");
   const search = document.getElementById("search-input");
@@ -2435,11 +2975,10 @@ document.addEventListener("htmx:responseError", ({ detail }) => {
 });
 
 function bindPlayerInputs() {
-  document.getElementById("player-chapter")?.addEventListener("change", (e) => {
-    if (e.target.value !== "") {
-      seekTrack(Number(e.target.value));
-      e.target.value = "";
-    }
+  browserPlayer?.bindSubtitle(document.getElementById("player-sub"));
+  document.getElementById("player-repeat")?.addEventListener("change", (e) => {
+    state.player.repeat = e.target.value;
+    browserPlayer?.save();
   });
   document.getElementById("player-seek")?.addEventListener("input", (e) => {
     const seek = e.target;
@@ -2453,6 +2992,9 @@ function bindPlayerInputs() {
     accumulateListened();
     state.player.playbackRate = Number(e.target.value);
     audio.playbackRate = state.player.playbackRate;
+    updateActiveSubtitle();
+    syncPlayerDOMFast();
+    void sendHeartbeat();
   });
   document.getElementById("player-volume")?.addEventListener("input", (e) => {
     audio.volume = Number(e.target.value) / 100;
@@ -2523,6 +3065,8 @@ function isWorkDrawerBackground(target) {
 const pendingFavoriteDetails = new Set();
 
 document.addEventListener("click", async (e) => {
+  const tools = document.querySelector(".drawer-tools[open]");
+  if (tools && !e.target.closest(".drawer-tools summary")) tools.open = false;
   if (!e.target.closest("#search-form")) searchSuggestions?.close();
   if (e.target.closest("a.dlsite-link")) return;
   const summary = e.target.closest(".settings-page details > summary");
@@ -2539,7 +3083,7 @@ document.addEventListener("click", async (e) => {
   const act = target.dataset.action;
 
   try {
-    if (handleLibraryAction(target)) {
+    if (handleLibraryAction(target, playbackAge())) {
       render();
       focusLibraryForm();
       return;
@@ -2559,7 +3103,7 @@ document.addEventListener("click", async (e) => {
         syncSidebarPresentation();
         break;
       case "toggle-theme":
-        state.theme = state.theme === "dark" ? "light" : "dark";
+        state.theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
         savePreference("theme", state.theme);
         render();
         break;
@@ -2578,6 +3122,7 @@ document.addEventListener("click", async (e) => {
       case "filter-va":
       case "filter-tag": {
         e.preventDefault();
+        if (target.closest("#player-queue")) setQueueOpen(false);
         const facet = act.slice("filter-".length);
         const keepDrawer = Boolean(target.closest(".drawer"));
         const query = state.tab === "works"
@@ -2587,13 +3132,14 @@ document.addEventListener("click", async (e) => {
         const activeSource = query.get("source") ?? new URLSearchParams(state.browseQuery).get("source");
         const source = detailSource ?? activeSource;
         const changingSource = detailSource && detailSource !== activeSource;
+        if (facet === "tag") query.delete("extra_tag");
         const currentValue = query.get(facet);
         const option = document.getElementById(act)?.selectedOptions?.[0];
         const toggled = !changingSource && (currentValue === target.dataset.val ||
           (option?.value === currentValue && option.textContent === target.dataset.val));
         if (source) query.set("source", source);
         if (changingSource) {
-          for (const name of [...catalogFacetNames, "q", "category", "facet_label", "storage_id", "subtitle_only"]) {
+          for (const name of [...catalogFacetNames, "extra_tag", "series", "series_name", "series_section", "q", "category", "facet_label", "storage_id", "subtitle_only"]) {
             query.delete(name);
           }
         }
@@ -2627,6 +3173,12 @@ document.addEventListener("click", async (e) => {
         render();
         break;
       }
+      case "playlist-add-work":
+        if (state.detail) {
+          showWorkPicker(state.detail);
+          render();
+        }
+        break;
       case "playlist-add-track": {
         const work = state.detail;
         const track = work?.tracks?.find(({ id }) => id === Number(target.dataset.trackId));
@@ -2638,12 +3190,12 @@ document.addEventListener("click", async (e) => {
         break;
       }
       case "playlist-play": {
-        const playlist = getPlaylist(target.dataset.playlistId);
+        const playlist = getPlaylist(target.dataset.playlistId, playbackAge());
         if (playlist?.tracks.length) {
           const index = target.dataset.trackId
             ? playlist.tracks.findIndex(({ id }) => id === Number(target.dataset.trackId))
             : Number(target.dataset.index);
-          if (index >= 0) await playSavedQueue(playlist.tracks, index);
+          if (index >= 0) await playSavedQueue(playlist.tracks, index, { playlist: true });
         }
         break;
       }
@@ -2658,9 +3210,10 @@ document.addEventListener("click", async (e) => {
         break;
       case "player-toggle":
         if (!state.player.track) return;
-        if (state.player.error) await playQueueIndex(state.player.queueIndex, state.player.currentTime, null, { forceReload: true });
+        if (recovery.wantsPlayback && state.player.status) pausePlayback();
+        else if (state.player.error) await playQueueIndex(state.player.queueIndex, state.player.currentTime, null, { forceReload: true });
         else if (audio.paused) await resumeTrack();
-        else audio.pause();
+        else pausePlayback();
         break;
       case "toggle-player-collapse":
         togglePlayerCollapse();
@@ -2692,8 +3245,69 @@ document.addEventListener("click", async (e) => {
         if (state.player.sleepMenuOpen) closePlayerOverlay(false);
         setQueueOpen(!state.player.queueOpen);
         break;
+      case "player-panel":
+        selectPlayerPanel(target.dataset.panel);
+        break;
+      case "player-caption":
+        selectPlayerPanel(state.player.error ? "info" : "subtitles");
+        break;
+      case "player-pip":
+        await browserPlayer.toggleOverlay();
+        break;
+      case "reset-subtitle":
+        delete state.player.position;
+        browserPlayer.save();
+        renderPlayerOnly();
+        break;
+      case "player-art":
+        previewPlayerCover(state.player.workno);
+        break;
+      case "player-library-add":
+        showPlaylistPicker(state.player.track);
+        render();
+        break;
+      case "player-work-add": {
+        const track = state.player.track;
+        const work = await api(`/api/works/${encodeURIComponent(track.workno)}?skip_remote_tracks=1`, {
+          signal: AbortSignal.timeout(PLAYER_REQUEST_TIMEOUT),
+        });
+        if (track !== state.player.track || !visibleLibraryWork(work, playbackAge())) return;
+        showWorkPicker({ ...work, live_source: track.live_source, live_category: track.live_category });
+        render();
+        break;
+      }
+      case "player-refresh":
+        cancelRecovery();
+        recovery.wantsPlayback = true;
+        await executePlaybackRecovery();
+        break;
+      case "reload-resume":
+        await loadResumePlayer(document.getElementById("resume-player"), playbackAge());
+        break;
+      case "resume-work": {
+        const track = workResumeTrack();
+        if (!track) break;
+        const entry = state.detail.resume;
+        const directory = normalizeRelPath(track.rel_path).split("/").slice(0, -1).join("/");
+        await startPlayFromTree(track.id, directory, entry.position, historyRate(historyQueue(entry)));
+        break;
+      }
       case "toggle-player-subtitles":
-        state.player.showSubtitles = !state.player.showSubtitles;
+        browserPlayer.toggleInlineCaptions();
+        renderPlayerOnly();
+        break;
+      case "player-cue": {
+        const cue = state.player.cues[Number(target.dataset.index)];
+        if (!cue) break;
+        seekTrack(cue.start);
+        if (audio.paused) await resumeTrack();
+        break;
+      }
+      case "player-chapter":
+        seekTrack(Number(target.dataset.start));
+        break;
+      case "retry-subtitles":
+        void loadSubtitles(state.player.track.id, playerRequestId);
         renderPlayerOnly();
         break;
       case "toggle-sleep-menu":
@@ -2702,7 +3316,7 @@ document.addEventListener("click", async (e) => {
         break;
       case "set-sleep-timer":
         setSleepMenuOpen(false);
-        setSleepTimer(Number(target.dataset.minutes));
+        setSleepTimer(Number(target.dataset.minutes ?? 0), target.dataset.boundary);
         renderPlayerOnly();
         break;
       case "toggle-mute": {
@@ -2715,7 +3329,9 @@ document.addEventListener("click", async (e) => {
       case "toggle-incognito": {
         const heartbeat = sendHeartbeat(false);
         state.player.incognito = !state.player.incognito;
-        renderPlayerOnly();
+        revokePlayerRecording();
+        browserPlayer?.save();
+        render();
         await heartbeat;
         break;
       }
@@ -2764,7 +3380,7 @@ document.addEventListener("click", async (e) => {
             editor.inert = true;
             editor.setAttribute("aria-hidden", "true");
             target.setAttribute("aria-expanded", "false");
-            target.textContent = "编辑";
+            target.textContent = "编辑资料";
           }
         }
         break;
@@ -2811,6 +3427,13 @@ document.addEventListener("click", async (e) => {
       }
       case "jump-edition": {
         const workno = target.dataset.workno;
+        if (state.detail?.live_source) {
+          await openWorkDrawer(workno, {
+            liveSource: state.detail.live_source,
+            liveCategory: state.detail.live_category,
+          });
+          break;
+        }
         const requestId = drawerRequestId + 1;
         try {
           await openWorkDrawer(workno);

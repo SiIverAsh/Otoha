@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -50,7 +51,7 @@ func asmrOneAgeSearch(mode string) string {
 	}
 }
 
-func (a *API) loadOnlineCatalogPage(ctx context.Context, cfg config.Config, data *views.CatalogData) error {
+func fetchOnlinePage(ctx context.Context, cfg config.Config, data *views.CatalogData) {
 	ctx, cancel := context.WithTimeout(ctx, onlineCatalogTimeout)
 	defer cancel()
 	query := data.Query
@@ -63,8 +64,14 @@ func (a *API) loadOnlineCatalogPage(ctx context.Context, cfg config.Config, data
 	if err != nil {
 		slog.WarnContext(ctx, "could not load online catalog page", "source", query.Options.Source, "page", query.Options.Page, "error", err)
 		data.OnlineError = true
-		return nil
 	}
+}
+
+func (a *API) addCatalogProgress(ctx context.Context, data *views.CatalogData) error {
+	query := data.Query
+	data.Works = slices.DeleteFunc(data.Works, func(work db.Work) bool {
+		return work.Workno == "" || slices.Contains(data.FailedWorks, work.Workno)
+	})
 	if len(data.Works) == 0 || (query.Options.Progress == "" && query.View != "table") {
 		return nil
 	}
@@ -122,6 +129,12 @@ func asmrOneCatalogSearch(query views.CatalogQuery) (string, error) {
 			return "", fmt.Errorf("invalid ASMR.one %s filter", facet.kind)
 		}
 		terms = append(terms, "$"+facet.kind+":"+facet.value+"$")
+	}
+	for _, tag := range query.ExtraTags {
+		if strings.ContainsRune(tag, '$') || strings.ContainsFunc(tag, unicode.IsControl) {
+			return "", fmt.Errorf("invalid ASMR.one tag filter")
+		}
+		terms = append(terms, "$tag:"+tag+"$")
 	}
 	return strings.Join(terms, " "), nil
 }
@@ -191,12 +204,21 @@ func browseASMR18(ctx context.Context, cfg config.Config, query views.CatalogQue
 		return nil, false, err
 	}
 	opts := query.Options
+	// ASMR18 supports tag intersections natively. For mixed facets
+	// load the circle or tag archive, then verify the remaining credits.
+	tags := query.ExtraTags
+	if opts.Circle != "" {
+		opts.VA, opts.Tag, tags = "", "", nil
+	} else if opts.Tag != "" {
+		opts.VA = ""
+	}
 	page, err := client.BrowseFiltered(ctx, asmr18.CatalogFilters{
-		Category: query.Category,
-		Circle:   opts.Circle,
-		VA:       opts.VA,
-		Tag:      opts.Tag,
-		Keyword:  query.Query,
+		Category:  query.Category,
+		Circle:    opts.Circle,
+		VA:        opts.VA,
+		Tag:       opts.Tag,
+		ExtraTags: tags,
+		Keyword:   query.Query,
 	}, opts.Page)
 	if err != nil {
 		return nil, false, err
@@ -219,12 +241,16 @@ func (a *API) SuggestOnline(w http.ResponseWriter, r *http.Request) {
 	query.Options.Page, query.Options.PageSize = 1, suggestionLimit
 	query.View = "grid"
 	cfg := a.Cfg.Snapshot()
-	if query.FacetLabel && !resolveCatalogFacetLabels(&query, a.onlineCatalogFacets(r.Context(), cfg, query.Options.Source)) {
-		writeErr(w, http.StatusBadGateway, "暂时无法确认所选音源的筛选条件")
-		return
-	}
 	page := views.CatalogData{Query: query}
-	if err := a.loadOnlineCatalogPage(r.Context(), cfg, &page); err != nil || page.OnlineError {
+	if query.FacetLabel || query.SeriesID != "" || (query.Options.Source == db.ASMR18Source && needsVerification(query)) {
+		facets := a.onlineCatalogFacets(r.Context(), cfg, query.Options.Source)
+		page.Circles, page.VAs, page.Tags = facets.circles, facets.vas, facets.tags
+		if query.FacetLabel && !resolveCatalogFacetLabels(&page.Query, facets) {
+			writeErr(w, http.StatusBadGateway, "暂时无法确认所选音源的筛选条件")
+			return
+		}
+	}
+	if err := a.catalogPage(r, cfg, &page); err != nil || page.OnlineError {
 		writeErr(w, http.StatusBadGateway, "暂时无法获取在线搜索建议")
 		return
 	}
@@ -268,6 +294,7 @@ func catalogWork(metadata dlsite.Metadata) db.Work {
 	return db.Work{
 		Workno: metadata.Workno, AsmrOneID: metadata.AsmrOneID, Title: metadata.Title,
 		CircleID: metadata.CircleID, CircleName: metadata.CircleName,
+		SeriesID: metadata.SeriesID, SeriesName: metadata.SeriesName,
 		AgeCategory: metadata.AgeCategory, ReleaseDate: metadata.ReleaseDate, CreateDate: metadata.CreateDate,
 		HasSubtitle: metadata.HasSubtitle, Rating: metadata.Rating, DLCount: metadata.DLCount,
 		CoverURL: metadata.CoverURL, SourceURL: metadata.SourceURL,

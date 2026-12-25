@@ -34,15 +34,17 @@ func activityDuration(seconds float64) string {
 	}
 }
 
-func activityDayURL(query CatalogQuery, date string) string {
-	values := query.Values()
-	values.Set("day", date)
-	return "/history?" + values.Encode()
+func (pages HistoryPages) dayURL(query CatalogQuery, date string) string {
+	pages.Day = date
+	return pages.link(query, query.Options.Page)
 }
 
-templ listeningActivity(query CatalogQuery, activity history.Activity) {
+templ listeningActivity(query CatalogQuery, activity history.Activity, pages HistoryPages) {
 	<section class="listening-activity" aria-labelledby="activity-heading">
-		<h2 id="activity-heading">收听活动</h2>
+		<div class="section-heading">
+			<h2 id="activity-heading">收听活动</h2>
+			<span class="page-count">累计 { activityDuration(activity.LifetimeSeconds) }</span>
+		</div>
 		<p>最近 20 周 · { strconv.Itoa(len(activity.DailySeconds)) } 个收听日 · 实听 { activityDuration(activity.TotalSeconds) }</p>
 		<div class="activity-calendar" aria-label="最近 20 周的每日收听时长">
 			<div class="activity-week activity-weekdays" aria-hidden="true">
@@ -65,7 +67,7 @@ templ listeningActivity(query CatalogQuery, activity history.Activity) {
 								<a
 									class="activity-cell"
 									data-level={ activityLevel(seconds) }
-									{ CatalogLinkAttributes(activityDayURL(query, date))... }
+									{ CatalogLinkAttributes(pages.dayURL(query, date))... }
 									title={ label }
 									aria-label={ label }
 									if activity.SelectedDay == date {
@@ -86,6 +88,7 @@ templ listeningActivity(query CatalogQuery, activity history.Activity) {
 			}
 		</ul>
 		<p class="activity-note">跨日会话按最后收听日汇总（{ activity.Today.Format("MST") }）。</p>
+		@weeklyChart(query, activity, pages)
 		if activity.SelectedDay != "" {
 			<h3>{ activity.SelectedDay } · { activityDuration(activity.DailySeconds[activity.SelectedDay]) }</h3>
 			if len(activity.Works) == 0 {
@@ -102,4 +105,52 @@ templ listeningActivity(query CatalogQuery, activity history.Activity) {
 			}
 		}
 	</section>
+}
+
+func (pages HistoryPages) weekURL(query CatalogQuery, day time.Time) string {
+	pages.Week = day.Format(time.DateOnly)
+	return pages.link(query, query.Options.Page)
+}
+
+templ weeklyChart(query CatalogQuery, activity history.Activity, pages HistoryPages) {
+	{{ week := activity.Week }}
+	<details class="weekly-chart" open?={ week.End.Before(activity.Today) }>
+		<summary>声优与社团周榜 · { week.Start.Format("01/02") } – { week.End.Format("01/02") } · { activityDuration(week.Seconds) }</summary>
+		<nav aria-label="周榜日期" class="settings-actions">
+			<a { CatalogLinkAttributes(pages.weekURL(query, week.Start.AddDate(0, 0, -7)))... } class="button-link">上周</a>
+			if week.End.Before(activity.Today) {
+				<a { CatalogLinkAttributes(pages.weekURL(query, week.Start.AddDate(0, 0, 7)))... } class="button-link">下周</a>
+				<a { CatalogLinkAttributes(pages.weekURL(query, activity.Today))... } class="button-link">本周</a>
+			}
+		</nav>
+		if week.Hidden > 0 {
+			<p>按分级隐藏了 { activityDuration(week.Hidden) }</p>
+		}
+		<div class="rankings">
+			@ranking("声优", week.Actors, week.MissingActors)
+			@ranking("社团", week.Circles, week.MissingCircles)
+		</div>
+		<p class="activity-note">多人出演时，每人均计入该作品的完整实听时长。</p>
+	</details>
+}
+
+templ ranking(title string, credits []history.Credit, missing float64) {
+	<div>
+		<h3>{ title }</h3>
+		<ol>
+			for _, credit := range credits {
+				<li>
+					<span>{ credit.Name }</span>
+					<meter min="0" max={ fmt.Sprint(credits[0].Seconds) } value={ fmt.Sprint(credit.Seconds) }></meter>
+					<span class="mono">{ activityDuration(credit.Seconds) }</span>
+				</li>
+			}
+		</ol>
+		if len(credits) == 0 {
+			<p>暂无记录</p>
+		}
+		if missing > 0 {
+			<p>未标注{ title } · { activityDuration(missing) }</p>
+		}
+	</div>
 }

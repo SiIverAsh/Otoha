@@ -58,21 +58,28 @@ templ WorkDrawer(detail *db.WorkDetail, payload string, editing bool, localAttac
 			</span>
 			<div class="drawer-actions">
 				@FavoriteButton(detail.Work, "icon-button")
-				<button type="button" data-action="sync-work-tracks" title="同步或补全音轨">同步音轨</button>
-				<button type="button" data-action="toggle-edit-meta" aria-expanded={ fmt.Sprint(editing) }>
-					if editing {
-						取消编辑
-					} else {
-						编辑
-					}
-				</button>
-				<button type="button" data-action="scrape-work" title="刷新该作品元数据">刷新</button>
+				<details class="drawer-tools">
+					<summary class="icon-button" aria-label="更多作品操作" title="更多作品操作">@Icon("more")</summary>
+					<div>
+						<button type="button" data-action="copy-text" data-copy-text={ detail.Title }>复制标题</button>
+						<button type="button" data-action="sync-work-tracks" title="同步或补全音轨">同步音轨</button>
+						<button type="button" data-action="toggle-edit-meta" aria-expanded={ fmt.Sprint(editing) }>
+							if editing {
+								取消编辑
+							} else {
+								编辑资料
+							}
+						</button>
+						<button type="button" data-action="scrape-work">刷新资料</button>
+					</div>
+				</details>
 				<button type="button" class="icon-button" data-action="close-drawer" aria-label="关闭作品详情" title="关闭 (Esc)">
 					@Icon("close")
 				</button>
 			</div>
 		</div>
 		@drawerHeader(detail)
+		<div data-detail-sections></div>
 		<div id="drawer-metadata-editor" class="disclosure" aria-hidden={ fmt.Sprint(!editing) } inert?={ !editing }>
 			<div class="disclosure-content">
 				if editing {
@@ -82,10 +89,13 @@ templ WorkDrawer(detail *db.WorkDetail, payload string, editing bool, localAttac
 		</div>
 		@drawerPersonalState(detail)
 		@drawerAttachments(localAttachments, parseMetadataList[drawerRemoteAttachment](detail.RemoteFilesJSON))
-		<div class="drawer-section">
+		<div id="resume-work"></div>
+		<div class="drawer-section" data-track-tree>
 			<div class="drawer-section-title">
-				<span>音轨目录树 ({ fmt.Sprint(len(detail.Tracks)) })</span>
-				<span style="font-weight:400;">按目录建队</span>
+				<span>音轨 ({ fmt.Sprint(len(detail.Tracks)) })</span>
+				if len(detail.Tree) > 0 {
+					<span style="font-weight:400;">按目录播放</span>
+				}
 			</div>
 			if len(detail.Tree) > 0 {
 				@drawerTrackNodes(detail.Tree, detail.Workno, "")
@@ -106,7 +116,7 @@ templ WorkDrawer(detail *db.WorkDetail, payload string, editing bool, localAttac
 
 templ drawerHeader(detail *db.WorkDetail) {
 	{{
-		editions := drawerEditions(detail.LanguageEditionsJSON)
+		editions := workEditions(detail)
 		original := originalWorkno(detail)
 		circle := cmp.Or(detail.CircleName, detail.CircleID)
 	}}
@@ -114,7 +124,7 @@ templ drawerHeader(detail *db.WorkDetail) {
 		<div class="drawer-hero">
 			<img class="drawer-cover" src={ CoverURL(detail.Workno) } alt=""/>
 			<div class="drawer-hero-copy">
-				<h2 class="drawer-title">{ detail.Title }</h2>
+				<h2 class="drawer-title" data-detail-name>{ detail.Title }</h2>
 				<dl class="drawer-meta">
 					if circle != "" {
 						<div>
@@ -150,11 +160,13 @@ templ drawerHeader(detail *db.WorkDetail) {
 				</dl>
 			</div>
 		</div>
-		<dl class="drawer-stats" title={ workCredits(detail) }>
-			for _, stat := range workStats(detail) {
-				<div><dt>{ stat.label }</dt><dd>{ stat.value }</dd></div>
-			}
-		</dl>
+		if stats := workStats(detail); len(stats) > 0 {
+			<dl class="drawer-stats" title={ workCredits(detail) }>
+				for _, stat := range stats {
+					<div><dt>{ stat.label }</dt><dd>{ stat.value }</dd></div>
+				}
+			</dl>
+		}
 		if len(editions) > 0 {
 			<div class="drawer-editions" role="group" aria-label="语言版本">
 				for _, edition := range editions {
@@ -163,6 +175,9 @@ templ drawerHeader(detail *db.WorkDetail) {
 						class={ "tag-pill drawer-edition", templ.KV("user-tag", edition.Workno == detail.Workno) }
 						data-action="jump-edition"
 						data-workno={ edition.Workno }
+						data-lang={ edition.Lang }
+						aria-pressed={ fmt.Sprint(edition.Workno == detail.Workno) }
+						disabled?={ edition.Workno == detail.Workno }
 						title={ "切换/检索语言版本 " + edition.Workno }
 					>
 						<span class="drawer-edition-language">{ edition.displayLanguage() }</span><span class="mono">{ edition.Workno }</span>
@@ -171,7 +186,9 @@ templ drawerHeader(detail *db.WorkDetail) {
 			</div>
 		}
 		<div class="drawer-link-row">
-			@DLsiteLink(detail.Work, "drawer-dlsite", "在 DLsite 查看")
+			<button type="button" data-detail-translate aria-pressed="false">翻译名称</button>
+			<button type="button" data-action="playlist-add-work" data-workno={ detail.Workno }>加入列表</button>
+			@DLsiteLink(detail.Work, "drawer-dlsite", "DLsite")
 		</div>
 	</div>
 }
@@ -228,22 +245,28 @@ templ drawerPersonalState(detail *db.WorkDetail) {
 		}
 	}}
 	<div class="drawer-section">
-		<div class="drawer-section-title">个人状态与自定义标签</div>
-		<div class="drawer-state-fields">
-			<select id="state-progress" aria-label="个人收听进度">
-				for _, option := range CatalogProgressOptions() {
-					<option value={ option.Value } selected?={ detail.Progress == option.Value }>{ option.Label }</option>
-				}
-			</select>
-			<select id="state-rating" aria-label="个人评分">
-				<option value="0">未评分</option>
-				for rating := 5; rating > 0; rating-- {
-					<option value={ fmt.Sprint(rating) } selected?={ detail.UserRating != nil && *detail.UserRating == rating }>{ strings.Repeat("★", rating) }</option>
-				}
-			</select>
-			<input id="state-review" aria-label="个人短评" value={ review } placeholder="短评备注..."/>
-			<button type="button" data-action="save-state">保存</button>
-		</div>
+		<details class="drawer-personal">
+			<summary class="drawer-section-title">个人状态与自定义标签</summary>
+			<div class="drawer-state-fields">
+				<select id="state-progress" aria-label="个人收听进度">
+					for _, option := range CatalogProgressOptions() {
+						<option value={ option.Value } selected?={ detail.Progress == option.Value }>{ option.Label }</option>
+					}
+				</select>
+				<select id="state-rating" aria-label="个人评分">
+					<option value="0">未评分</option>
+					for rating := 5; rating > 0; rating-- {
+						<option value={ fmt.Sprint(rating) } selected?={ detail.UserRating != nil && *detail.UserRating == rating }>{ strings.Repeat("★", rating) }</option>
+					}
+				</select>
+				<input id="state-review" aria-label="个人短评" value={ review } placeholder="短评备注..."/>
+				<button type="button" data-action="save-state">保存</button>
+			</div>
+			<div class="drawer-tag-fields">
+				<input id="user-tags-input" aria-label="自定义标签" value={ drawerTagNames(detail.Tags, "user") } placeholder="自定义标签（逗号分隔）"/>
+				<button type="button" data-action="save-user-tags">更新标签</button>
+			</div>
+		</details>
 		<div class="drawer-tags">
 			for _, tag := range detail.Tags {
 				<button
@@ -254,10 +277,6 @@ templ drawerPersonalState(detail *db.WorkDetail) {
 					title={ tag.Name }
 				>{ tag.Name }</button>
 			}
-		</div>
-		<div class="drawer-tag-fields">
-			<input id="user-tags-input" aria-label="自定义标签" value={ drawerTagNames(detail.Tags, "user") } placeholder="自定义标签（逗号分隔）"/>
-			<button type="button" data-action="save-user-tags">更新标签</button>
 		</div>
 	</div>
 }
@@ -274,7 +293,8 @@ templ drawerTrackNodes(nodes []*db.TrackTreeNode, workno string, parentRel strin
 					data-folder-key={ workno + ":" + node.RelPath }
 					style="background:transparent;border:0;max-width:100%;text-align:left;"
 				>
-					<span data-folder-chevron aria-hidden="true">▸</span> 📁 { node.Name }
+					<span data-folder-chevron aria-hidden="true">▸</span>
+					<span data-detail-name>{ node.Name }</span>
 					if hlsFolder(node.Children) {
 						<span class="badge badge-format" title="通过 HLS 流播放">HLS</span>
 					}
@@ -295,7 +315,7 @@ templ drawerTrack(name string, track *db.Track, parentRel string) {
 	<div class="tree-track" title={ track.RelPath }>
 		<div class="tree-track-row">
 			<button type="button" class="tree-track-name" data-action="play-track" data-track-id={ fmt.Sprint(track.ID) } data-folder-rel={ parentRel }>
-				<span data-playing-marker hidden>▶ </span>{ name }
+				<span data-playing-marker hidden>▶ </span><span data-detail-name>{ name }</span>
 			</button>
 			<span class="tree-track-meta">
 				if track.HasSubtitle {
@@ -313,6 +333,28 @@ templ drawerTrack(name string, track *db.Track, parentRel string) {
 				@Icon("plus")
 			</button>
 		</div>
+		if len(track.Chapters) > 0 {
+			<details class="drawer-chapters">
+				<summary>章节曲目 ({ fmt.Sprint(len(track.Chapters)) })</summary>
+				for _, chapter := range track.Chapters {
+					<div>
+						<button type="button" data-detail-chapter={ fmt.Sprint(chapter.Start) } data-track-id={ fmt.Sprint(track.ID) } data-folder-rel={ parentRel }>
+							<time>
+								if chapter.Start == 0 {
+									00:00
+								} else {
+									{ FormatDuration(chapter.Start) }
+								}
+							</time>
+							<span data-detail-name>{ chapter.Title }</span>
+						</button>
+						<button type="button" class="icon-button track-copy-button" data-action="copy-text" data-copy-text={ chapter.Title } aria-label="复制章节原名">
+							@Icon("copy")
+						</button>
+					</div>
+				}
+			</details>
+		}
 		if track.PlayPosition > 0 {
 			<div class="track-progress-bg"><div class="track-progress-fill" style={ "width:" + trackProgressWidth(track) }></div></div>
 		}

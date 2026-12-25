@@ -164,3 +164,19 @@ func TestWorkDrawerRendersTrackTreeAndPlaybackData(t *testing.T) {
 		t.Fatalf("missing work drawer status = %d", response.Code)
 	}
 }
+
+func TestWorkDrawerRejectsWorkOutsideRequestedRating(t *testing.T) {
+	handler := managementTestAPI(t)
+	const workno = "RJ000951"
+	work := &dlsite.Metadata{Workno: workno, Title: "Restricted", AgeCategory: dlsite.AgeR18}
+	if err := handler.Store.SaveMetadata(t.Context(), work, "", false); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/ui/works/"+workno+"?age=general", nil)
+	req.SetPathValue("workno", workno)
+	response := httptest.NewRecorder()
+	handler.WorkDrawer(response, req)
+	if response.Code != http.StatusForbidden {
+		t.Errorf("got status %d, wanted the general-only drawer to reject the work", response.Code)
+	}
+}

@@ -14,7 +14,9 @@ templ CatalogHiddenFields(query CatalogQuery, omit ...string) {
 	{{ values := query.Values() }}
 	for _, key := range slices.Sorted(maps.Keys(values)) {
 		if !slices.Contains(omit, key) {
-			<input type="hidden" name={ key } value={ values.Get(key) }/>
+			for _, value := range values[key] {
+				<input type="hidden" name={ key } value={ value }/>
+			}
 		}
 	}
 }
@@ -41,6 +43,10 @@ templ Catalog(data CatalogData) {
 			}
 		</div>
 		<div class="page-actions">
+			<button class="icon-button" type="button" data-action="open-work-link" aria-label="打开作品链接或 RJ 号" title="打开作品链接或 RJ 号">@Icon("link")</button>
+			if data.Query.Online() {
+				<button class="icon-button" type="button" data-action="refresh-catalog" aria-label="刷新" title="刷新">@Icon("refresh")</button>
+			}
 			<div class="view-toggle" aria-label="作品显示方式">
 				@catalogViewLink(data.Query, "grid", "grid", "封面网格")
 				@catalogViewLink(data.Query, "table", "list", "紧凑表格")
@@ -52,6 +58,15 @@ templ Catalog(data CatalogData) {
 	}
 	@catalogFilters(data)
 	@catalogFacetStatus(data)
+	if data.Query.Query == "" && data.Query.Options.Page == 1 && !data.Query.hasWorkFilters() {
+		<section id="recommendations" aria-label="为你推荐" hidden></section>
+	}
+	if len(data.FailedWorks) > 0 {
+		<div class="banner-warn" role="status">
+			有 { strconv.Itoa(len(data.FailedWorks)) } 部作品未能核对筛选条件。
+			<button type="button" data-action="retry-members">仅重试失败的作品</button>
+		</div>
+	}
 	if data.OnlineError {
 		<div class="empty-state" role="alert">
 			@Icon("headphones")
@@ -137,7 +152,7 @@ templ catalogFilters(data CatalogData) {
 		hx-swap="innerHTML"
 		hx-push-url="true"
 	>
-		@CatalogHiddenFields(data.Query, "page", "source", "age", "category", "progress", "circle", "va", "tag")
+		@CatalogHiddenFields(data.Query, "page", "source", "age", "category", "sort_by", "progress", "circle", "va", "tag")
 		<select id="filter-source" name="source" aria-label="音源">
 			<option value="all" selected?={ opts.Source == db.AllWorkSources }>本地媒体库</option>
 			<option value="asmrone" selected?={ opts.Source == db.ASMRoneSource }>ASMR.one</option>
@@ -148,45 +163,86 @@ templ catalogFilters(data CatalogData) {
 				<option value={ option.Value } selected?={ opts.AgeMode == option.Value }>{ option.Label }</option>
 			}
 		</select>
-		if opts.Source == db.ASMR18Source {
-			<select id="filter-source-category" name="category" aria-label="ASMR18 分类">
-				for _, option := range data.Query.categoryOptions() {
-					<option value={ option.Value } selected?={ data.Query.Category == option.Value }>{ option.Label }</option>
+		<details class="catalog-advanced" open?={ data.Query.hasWorkFilters() }>
+			<summary>筛选排序</summary>
+			<div class="filter-options">
+				if sortOptions := data.Query.SortOptions(); len(sortOptions) > 0 {
+					<select id="filter-sort" name="sort_by" aria-label="作品排序">
+						for _, option := range sortOptions {
+							<option value={ option.Value } selected?={ data.Query.Options.SortBy == option.Value }>{ option.Label }</option>
+						}
+					</select>
+					<a
+						href={ templ.URL(data.Query.ReverseSort().URL("/")) }
+						class="button-link icon-button sort-direction"
+						hx-boost="true"
+						hx-target="#page-content"
+						hx-swap="innerHTML"
+						if data.Query.Options.SortDesc {
+							aria-label="切换为升序"
+							title="当前为降序"
+						} else {
+							aria-label="切换为降序"
+							title="当前为升序"
+						}
+					>
+						if data.Query.Options.SortDesc {
+							@Icon("sort")
+						} else {
+							@Icon("chevron-up")
+						}
+					</a>
 				}
-			</select>
-		} else if data.Query.Category != "" {
-			<input type="hidden" name="category" value={ data.Query.Category }/>
-		}
-		<select id="filter-progress" name="progress" aria-label="收听进度">
-			<option value="" selected?={ opts.Progress == "" }>全部进度</option>
-			for _, option := range CatalogProgressOptions()[1:] {
-				<option value={ option.Value } selected?={ opts.Progress == option.Value }>{ option.Label }</option>
-			}
-		</select>
-		@facetSelect("circle", "社团", opts.Circle, data.Circles)
-		@facetSelect("va", "声优", opts.VA, data.VAs)
-		@facetSelect("tag", "标签", opts.Tag, data.Tags)
-		if opts.Source == db.ASMR18Source {
-			<button type="button" class="button-link" disabled title="ASMR18 目录未提供字幕筛选" aria-label="带字幕（ASMR18 目录未提供字幕筛选）">
-				@Icon("captions")
-				带字幕
-			</button>
-		} else {
-			<a
-				{ CatalogLinkAttributes(data.Query.subtitleURL())... }
-				class={ "button-link", templ.KV("active", opts.SubtitleOnly) }
-				if opts.SubtitleOnly {
-					aria-current="true"
-					aria-label="显示带字幕和不带字幕的作品"
+				if opts.Source == db.ASMR18Source {
+					<select id="filter-source-category" name="category" aria-label="ASMR18 分类">
+						for _, option := range data.Query.categoryOptions() {
+							<option value={ option.Value } selected?={ data.Query.Category == option.Value }>{ option.Label }</option>
+						}
+					</select>
+				} else if data.Query.Category != "" {
+					<input type="hidden" name="category" value={ data.Query.Category }/>
 				}
-			>
-				@Icon("captions")
-				带字幕
-			</a>
-		}
-		if data.Query.hasWorkFilters() {
-			<a { CatalogLinkAttributes(data.Query.BrowseURL("/"))... } class="button-link" data-clear-work-filters>清除筛选</a>
-		}
+				<select id="filter-progress" name="progress" aria-label="收听进度">
+					<option value="" selected?={ opts.Progress == "" }>全部进度</option>
+					for _, option := range CatalogProgressOptions()[1:] {
+						<option value={ option.Value } selected?={ opts.Progress == option.Value }>{ option.Label }</option>
+					}
+				</select>
+				@facetSelect("circle", "社团", opts.Circle, data.Circles)
+				@facetSelect("va", "声优", opts.VA, data.VAs)
+				@facetSelect("tag", "标签", opts.Tag, data.Tags)
+				if opts.Source == db.ASMR18Source {
+					<button type="button" class="button-link" disabled title="ASMR18 目录未提供字幕筛选" aria-label="带字幕（ASMR18 目录未提供字幕筛选）">
+						@Icon("captions")
+						带字幕
+					</button>
+				} else {
+					<a
+						{ CatalogLinkAttributes(data.Query.subtitleURL())... }
+						class={ "button-link", templ.KV("active", opts.SubtitleOnly) }
+						if opts.SubtitleOnly {
+							aria-current="true"
+							aria-label="显示带字幕和不带字幕的作品"
+						}
+					>
+						@Icon("captions")
+						带字幕
+					</a>
+				}
+				if data.Query.hasWorkFilters() {
+					<a { CatalogLinkAttributes(data.Query.BrowseURL("/"))... } class="button-link" data-clear-work-filters>清除筛选</a>
+				}
+				if data.Query.Online() && len(data.Tags) > 0 {
+					<button type="button" data-action="select-tags">
+						if len(data.Query.ExtraTags) > 0 {
+							已选 { strconv.Itoa(len(data.Query.ExtraTags) + 1) } 个标签
+						} else {
+							多选标签
+						}
+					</button>
+				}
+			</div>
+		</details>
 		<noscript><button type="submit">筛选</button></noscript>
 	</form>
 }
@@ -274,6 +330,9 @@ templ catalogGrid(data CatalogData) {
 				</button>
 				@favoriteButton(work, "icon-button card-favorite", data.Query.Options.Source)
 				@DLsiteLink(work, "card-dlsite", "")
+				if data.Query.Online() {
+					<button type="button" class="card-credits icon-button" data-action="work-credits" data-workno={ work.Workno } { catalogLiveAttributes(data.Query, work)... } aria-label="查看创作者和系列" title="查看创作者和系列">@Icon("users")</button>
+				}
 			</article>
 		}
 	</div>
@@ -358,7 +417,7 @@ templ catalogTable(data CatalogData) {
 								{ strconv.Itoa(work.TrackCount) }
 							}
 						</td>
-						<td class="mono">{ displayOr(work.ReleaseDate, "-") }</td>
+						<td class="mono" data-release-date={ work.ReleaseDate }>{ displayOr(work.ReleaseDate, "-") }</td>
 					</tr>
 				}
 			</tbody>

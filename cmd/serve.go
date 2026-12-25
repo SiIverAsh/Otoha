@@ -57,6 +57,7 @@ func runServe(args []string) error {
 	taskMgr := api.NewTaskManager(store, searchEng, cfg, logger)
 
 	router := api.NewRouter(api.Dependencies{
+		Version: Version,
 		Store:   store,
 		Search:  searchEng,
 		History: histSvc,

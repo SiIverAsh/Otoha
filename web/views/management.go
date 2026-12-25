@@ -1,14 +1,72 @@
 package views
 
 import (
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/SiIverAsh/otoha/internal/asmrone"
 	"github.com/SiIverAsh/otoha/internal/config"
 	"github.com/SiIverAsh/otoha/internal/db"
 	"github.com/SiIverAsh/otoha/internal/scrape"
 )
+
+// HistoryPages preserves listening filters independently of catalog preferences.
+type HistoryPages struct {
+	Count       int
+	Order       string
+	Sessions    bool
+	Day         string
+	Week        string
+	LocalFilter string
+}
+
+func (pages HistoryPages) values(query CatalogQuery) url.Values {
+	values := query.Values()
+	if pages.Day != "" {
+		values.Set("day", pages.Day)
+	}
+	if pages.Week != "" {
+		values.Set("week", pages.Week)
+	}
+	if pages.Sessions {
+		values.Set("history_view", "sessions")
+	}
+	if pages.Order != "" {
+		values.Set("release_order", pages.Order)
+	}
+	if pages.LocalFilter != "" {
+		values.Set("local_filter", pages.LocalFilter)
+	}
+	return values
+}
+
+func (pages HistoryPages) withoutFilter(query CatalogQuery) string {
+	pages.LocalFilter = ""
+	return pages.link(query, 1)
+}
+
+func (pages HistoryPages) link(query CatalogQuery, page int) string {
+	query.Options.Page = page
+	return "/history?" + pages.values(query).Encode()
+}
+
+func (pages HistoryPages) clearURL(query CatalogQuery, days int) string {
+	values := pages.values(query)
+	if days > 0 {
+		values.Set("days", strconv.Itoa(days))
+	}
+	return "/ui/history?" + values.Encode()
+}
+
+func (pages HistoryPages) deleteURL(query CatalogQuery, entryID int64) string {
+	values := pages.values(query)
+	if !pages.Sessions {
+		values.Set("delete_scope", "work")
+	}
+	return "/ui/history/" + strconv.FormatInt(entryID, 10) + "?" + values.Encode()
+}
 
 // HistoryRow pairs a history entry with the serialized state used to resume playback.
 type HistoryRow struct {
@@ -34,15 +92,15 @@ type SettingsTask struct {
 	PreviewJSON           string
 }
 
-func historyDeleteURL(path string, catalog CatalogQuery, day string, days int) string {
-	query := catalog.Values()
-	if day != "" {
-		query.Set("day", day)
+func firstMirror(cfg config.Config) string {
+	if len(cfg.AsmrOneBaseURLs) > 0 {
+		return cfg.AsmrOneBaseURLs[0]
 	}
-	if days > 0 {
-		query.Set("days", strconv.Itoa(days))
-	}
-	return path + "?" + query.Encode()
+	return ""
+}
+
+func mirrorPresets() []string {
+	return asmrone.DefaultBaseURLs
 }
 
 func historyTime(unix int64) string {

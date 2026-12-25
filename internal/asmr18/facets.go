@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -22,11 +23,12 @@ type FacetOption struct {
 
 // CatalogFilters holds the category, keyword, and taxonomy values for a source search.
 type CatalogFilters struct {
-	Category string
-	Circle   string
-	VA       string
-	Tag      string
-	Keyword  string
+	Category  string
+	Circle    string
+	VA        string
+	Tag       string
+	Keyword   string
+	ExtraTags []string
 }
 
 var (
@@ -42,6 +44,8 @@ func taxonomy(kind string) (string, error) {
 		return "cv", nil
 	case "tag":
 		return "genre", nil
+	case "series":
+		return "series", nil
 	default:
 		return "", fmt.Errorf("invalid ASMR18 facet kind")
 	}
@@ -59,7 +63,7 @@ func decodeTaxonomySlug(value string) (string, error) {
 	return decoded, nil
 }
 
-// FetchFacetOptions reads the public list for a circle, voice actor, or tag.
+// FetchFacetOptions reads the public taxonomy index for this kind.
 func (c *Client) FetchFacetOptions(ctx context.Context, kind string) ([]FacetOption, error) {
 	section, err := taxonomy(kind)
 	if err != nil {
@@ -166,7 +170,7 @@ func (c *Client) BrowseFiltered(ctx context.Context, filters CatalogFilters, pag
 		}
 		return c.Search(ctx, keyword, filters.Category, page)
 	}
-	if len(query) == 1 && keyword == "" {
+	if len(query) == 1 && keyword == "" && len(filters.ExtraTags) == 0 {
 		for _, facet := range facets {
 			if facet.slug != "" {
 				return c.BrowseFacet(ctx, facet.kind, facet.slug, filters.Category, page)
@@ -178,6 +182,18 @@ func (c *Client) BrowseFiltered(ctx context.Context, filters CatalogFilters, pag
 		if strings.ContainsAny(query.Get(key), ",+") {
 			return CatalogPage{}, fmt.Errorf("invalid ASMR18 facet slug")
 		}
+	}
+	if len(filters.ExtraTags) > 0 {
+		slugs := append([]string{filters.Tag}, filters.ExtraTags...)
+		slices.Sort(slugs)
+		for index, slug := range slugs {
+			decoded, err := decodeTaxonomySlug(slug)
+			if err != nil || strings.ContainsAny(decoded, ",+") || strings.ContainsFunc(decoded, unicode.IsSpace) {
+				return CatalogPage{}, fmt.Errorf("invalid ASMR18 tag in intersection")
+			}
+			slugs[index] = decoded
+		}
+		query.Set("tag", strings.Join(slugs, "+"))
 	}
 	if keyword != "" {
 		query.Set("s", keyword)

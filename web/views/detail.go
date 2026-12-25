@@ -90,16 +90,67 @@ func FormatDuration(seconds float64) string {
 }
 
 type drawerEdition struct {
-	Lang   string `json:"lang"`
-	Label  string `json:"label"`
-	Workno string `json:"workno"`
+	Lang     string      `json:"lang"`
+	Label    string      `json:"label"`
+	Workno   string      `json:"workno"`
+	Kind     string      `json:"edition_type"`
+	SourceID string      `json:"source_id"`
+	ID       json.Number `json:"id"`
+	Order    int         `json:"display_order"`
 }
 
 func (edition drawerEdition) displayLanguage() string {
 	if edition.Label != "" {
 		return edition.Label
 	}
+	switch edition.Lang {
+	case "JPN", "ja":
+		return "日本語"
+	case "CHI_HANS", "zh-CN":
+		return "简体中文"
+	case "CHI_HANT", "zh-TW":
+		return "繁體中文"
+	case "ENG", "en":
+		return "English"
+	case "KO_KR", "ko":
+		return "한국어"
+	}
 	return edition.Lang
+}
+
+func workEditions(detail *db.WorkDetail) []drawerEdition {
+	editions := drawerEditions(detail.LanguageEditionsJSON)
+	seen := make(map[string]bool)
+	for _, edition := range editions {
+		seen[edition.Workno] = true
+	}
+	// ASMR.one can list playable siblings even if the current
+	// edition's DLsite language list is sparse.
+	for _, sibling := range parseMetadataList[drawerEdition](detail.OtherEditionsJSON) {
+		sibling.Workno = dlsite.NormalizeWorkno(sibling.SourceID)
+		if sibling.Workno == "" {
+			if id, err := strconv.Atoi(sibling.ID.String()); err == nil && id > 0 && id < 100000000 {
+				sibling.Workno = dlsite.WorknoFromKikoeruID(id)
+			}
+		}
+		if sibling.Workno != "" && !seen[sibling.Workno] {
+			seen[sibling.Workno] = true
+			editions = append(editions, sibling)
+		}
+	}
+	if len(editions) > 0 && !seen[detail.Workno] {
+		current := drawerEdition{Workno: detail.Workno, Label: "当前版本"}
+		if detail.TranslationInfoJSON != "" {
+			var info struct {
+				Lang string `json:"lang"`
+			}
+			if err := json.Unmarshal([]byte(detail.TranslationInfoJSON), &info); err == nil && info.Lang != "" {
+				current.Lang, current.Label = info.Lang, ""
+			}
+		}
+		editions = append([]drawerEdition{current}, editions...)
+	}
+	return editions
 }
 
 func drawerEditions(raw string) []drawerEdition {
@@ -119,12 +170,17 @@ func drawerEditions(raw string) []drawerEdition {
 	}
 
 	valid := editions[:0]
+	seen := make(map[string]bool)
 	for _, edition := range editions {
 		edition.Workno = dlsite.NormalizeWorkno(edition.Workno)
-		if edition.Workno != "" {
+		if edition.Workno != "" && !seen[edition.Workno] && (edition.Kind == "" || strings.EqualFold(edition.Kind, "language")) {
+			seen[edition.Workno] = true
 			valid = append(valid, edition)
 		}
 	}
+	slices.SortStableFunc(valid, func(left, right drawerEdition) int {
+		return cmp.Compare(cmp.Or(left.Order, math.MaxInt), cmp.Or(right.Order, math.MaxInt))
+	})
 	return valid
 }
 
@@ -231,14 +287,17 @@ type workStat struct {
 }
 
 func workStats(work *db.WorkDetail) []workStat {
-	rating := "—"
-	if work.Rating != 0 {
-		rating = fmt.Sprintf("%.2f (%d)", work.Rating, work.RateCount)
-	}
-	stats := []workStat{
-		{label: "评分", value: rating},
-		{label: "销量", value: fmt.Sprint(work.DLCount)},
-		{label: "价格", value: fmt.Sprintf("¥%d", work.Price)},
+	var stats []workStat
+	if work.Rating > 0 || work.DLCount > 0 || work.Price > 0 {
+		rating := "—"
+		if work.Rating > 0 {
+			rating = fmt.Sprintf("%.2f (%d)", work.Rating, work.RateCount)
+		}
+		stats = []workStat{
+			{label: "评分", value: rating},
+			{label: "销量", value: fmt.Sprint(work.DLCount)},
+			{label: "价格", value: fmt.Sprintf("¥%d", work.Price)},
+		}
 	}
 	if work.Duration > 0 {
 		stats = append(stats, workStat{label: "时长", value: FormatDuration(float64(work.Duration))})

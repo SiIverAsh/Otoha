@@ -16,6 +16,8 @@ import (
 // QueueSnapshot stores the exact ordered track IDs and active index so resuming a work
 // with parallel directories (e.g. `SE有り` vs `SE無し`) never mixes versions (§9.5).
 type QueueSnapshot struct {
+	Playlist     bool    `json:"playlist,omitempty"`
+	PlaybackRate float64 `json:"playback_rate,omitempty"`
 	TrackIDs     []int64 `json:"track_ids"`
 	CurrentIndex int     `json:"current_index"`
 	FolderScope  string  `json:"folder_scope,omitempty"`
@@ -244,8 +246,8 @@ func advanceProgressTx(ctx context.Context, tx *sql.Tx, userID int64, workno str
 				ELSE COALESCE(SUM(COALESCE(tr.duration, source.duration - tr.start_seconds)), 0)
 			END
 			FROM track tr LEFT JOIN track source ON source.id = tr.source_track_id
-			WHERE tr.id IN (%s)
-		`, strings.Join(ph, ",")), args...).Scan(&targetDuration); err != nil {
+			WHERE tr.id IN (%s) AND tr.workno = ?
+		`, strings.Join(ph, ",")), append(args, workno)...).Scan(&targetDuration); err != nil {
 			return prog, false, err
 		}
 		if !targetDuration.Valid {
@@ -295,68 +297,78 @@ func ageSQLFilter(ageMode string) string {
 // ListHistory returns paginated session history ordered by last_at DESC while strictly enforcing
 // age_category filtering so hidden R18 works never leak titles (§9.5 & §9.6).
 func (s *Service) ListHistory(ctx context.Context, userID int64, ageMode string, page, pageSize int) ([]db.HistoryEntry, int, error) {
+	return s.SortedHistory(ctx, userID, ageMode, page, pageSize, "")
+}
+
+// SortedHistory pages sessions by release date, keeping undated works last.
+func (s *Service) SortedHistory(ctx context.Context, userID int64, ageMode string, page, pageSize int, order string) ([]db.HistoryEntry, int, error) {
+	return s.HistoryPage(ctx, userID, ageMode, PageOptions{Page: page, PageSize: pageSize, ReleaseOrder: order})
+}
+
+// Grouping determines whether to display every session or each work once.
+type Grouping uint8
+
+const (
+	// BySession preserves all sessions in the account's listening history.
+	BySession Grouping = iota
+	// ByWork displays each work's most recent session, including its queue.
+	ByWork
+)
+
+// PageOptions applies ordering and pagination after grouping visible entries.
+type PageOptions struct {
+	Page, PageSize int
+	ReleaseOrder   string
+	LocalFilter    string
+	Grouping       Grouping
+}
+
+// Use literal substrings so SQL wildcards in titles match themselves.
+// EXISTS keeps multiple matching tags or voices from duplicating sessions.
+const localHistoryFilter = `(
+	?2 = '' OR instr(lower(w.workno), lower(?2)) OR instr(lower(w.title), lower(?2))
+	OR instr(lower(w.circle_name), lower(?2)) OR instr(lower(w.series_name), lower(?2))
+	OR EXISTS (
+		SELECT 1 FROM work_person wp INNER JOIN person p ON p.id = wp.person_id
+		WHERE wp.workno = w.workno AND wp.role = 'va' AND instr(lower(p.name), lower(?2))
+	)
+	OR EXISTS (
+		SELECT 1 FROM work_tag wt INNER JOIN tag t ON t.id = wt.tag_id
+		WHERE wt.workno = w.workno AND instr(lower(t.name), lower(?2))
+	)
+)`
+
+// HistoryPage returns the selected entries and the total before pagination.
+func (s *Service) HistoryPage(ctx context.Context, userID int64, ageMode string, opts PageOptions) ([]db.HistoryEntry, int, error) {
 	if userID <= 0 {
 		userID = 1
 	}
-	if page <= 0 {
-		page = 1
+	if opts.PageSize <= 0 || opts.PageSize > 200 {
+		opts.PageSize = 30
 	}
-	if pageSize <= 0 || pageSize > 200 {
-		pageSize = 30
+	count := "COUNT(*)"
+	if opts.Grouping == ByWork {
+		count = "COUNT(DISTINCT lh.workno)"
 	}
-	ageCond := ageSQLFilter(ageMode)
-
 	var total int
 	countSQL := fmt.Sprintf(`
-		SELECT COUNT(*)
+		SELECT %s
 		FROM listen_history lh
 		JOIN work w ON w.workno = lh.workno
-		WHERE lh.user_id = ? AND %s
-	`, ageCond)
-	if err := s.store.DB().QueryRowContext(ctx, countSQL, userID).Scan(&total); err != nil {
-		return nil, 0, err
+		WHERE lh.user_id = ?1 AND %s AND %s
+	`, count, ageSQLFilter(ageMode), localHistoryFilter)
+	if err := s.store.DB().QueryRowContext(ctx, countSQL, userID, opts.LocalFilter).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count listening history: %w", err)
 	}
 	if total == 0 {
 		return []db.HistoryEntry{}, 0, nil
 	}
-
-	offset := (page - 1) * pageSize
-	q := fmt.Sprintf(`
-		SELECT
-			lh.id, lh.user_id, lh.workno, w.title, COALESCE(w.circle_name, ''), COALESCE(w.age_category, 0),
-			COALESCE(lh.track_id, 0), COALESCE(NULLIF(tr.display_title, ''), tr.rel_path, ''), COALESCE(tr.duration, 0),
-			lh.started_at, lh.last_at, COALESCE(lh.position, 0), COALESCE(lh.listened, 0), COALESCE(lh.queue_ctx, '')
-		FROM listen_history lh
-		JOIN work w ON w.workno = lh.workno
-		LEFT JOIN track tr ON tr.id = lh.track_id
-		WHERE lh.user_id = ? AND %s
-		ORDER BY lh.last_at DESC, lh.id DESC
-		LIMIT ? OFFSET ?
-	`, ageCond)
-
-	rows, err := s.store.DB().QueryContext(ctx, q, userID, pageSize, offset)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rows.Close()
-
-	var out []db.HistoryEntry
-	for rows.Next() {
-		var e db.HistoryEntry
-		if err := rows.Scan(
-			&e.ID, &e.UserID, &e.Workno, &e.WorkTitle, &e.CircleName, &e.AgeCategory,
-			&e.TrackID, &e.TrackName, &e.TrackDur,
-			&e.StartedAt, &e.LastAt, &e.Position, &e.Listened, &e.QueueCtx,
-		); err != nil {
-			return nil, 0, err
-		}
-		out = append(out, e)
-	}
-	return out, total, rows.Err()
+	opts.Page = min(max(opts.Page, 1), 1+(total-1)/opts.PageSize)
+	entries, err := s.historyRows(ctx, userID, ageMode, opts)
+	return entries, total, err
 }
 
-// ListRecent returns deduplicated most-recent works for the home/dashboard view (§9.5),
-// also enforcing age_category isolation (§9.6).
+// ListRecent returns each work's latest session for the home page.
 func (s *Service) ListRecent(ctx context.Context, userID int64, ageMode string, limit int) ([]db.HistoryEntry, error) {
 	if userID <= 0 {
 		userID = 1
@@ -364,36 +376,43 @@ func (s *Service) ListRecent(ctx context.Context, userID int64, ageMode string, 
 	if limit <= 0 || limit > 100 {
 		limit = 12
 	}
-	ageCond := ageSQLFilter(ageMode)
+	return s.historyRows(ctx, userID, ageMode, PageOptions{Page: 1, PageSize: limit, Grouping: ByWork})
+}
 
+func (s *Service) historyRows(ctx context.Context, userID int64, ageMode string, opts PageOptions) ([]db.HistoryEntry, error) {
+	condition := ageSQLFilter(ageMode)
+	if opts.Grouping == ByWork {
+		// The work index finds the latest session before LIMIT. Imported
+		// sessions may have larger IDs than more recent sessions.
+		condition += ` AND lh.id = (
+			SELECT newest.id FROM listen_history newest
+			WHERE newest.user_id = lh.user_id AND newest.workno = lh.workno
+			ORDER BY newest.last_at DESC, newest.id DESC LIMIT 1
+		)`
+	}
+	orderBy := "lh.last_at DESC, lh.id DESC"
+	switch opts.ReleaseOrder {
+	case "asc":
+		orderBy = "NULLIF(w.release_date, '') ASC NULLS LAST, " + orderBy
+	case "desc":
+		orderBy = "NULLIF(w.release_date, '') DESC NULLS LAST, " + orderBy
+	}
 	q := fmt.Sprintf(`
 		SELECT
 			lh.id, lh.user_id, lh.workno, w.title, COALESCE(w.circle_name, ''), COALESCE(w.age_category, 0),
 			COALESCE(lh.track_id, 0), COALESCE(NULLIF(tr.display_title, ''), tr.rel_path, ''), COALESCE(tr.duration, 0),
 			lh.started_at, lh.last_at, COALESCE(lh.position, 0), COALESCE(lh.listened, 0), COALESCE(lh.queue_ctx, '')
 		FROM listen_history lh
-		JOIN (
-			SELECT workno, MAX(id) AS latest_id
-			FROM (
-				SELECT id, workno, last_at FROM listen_history
-				WHERE user_id = ?
-			) sub
-			GROUP BY workno
-		) latest ON latest.workno = lh.workno AND lh.id = (
-			SELECT id FROM listen_history lh2
-			WHERE lh2.user_id = ? AND lh2.workno = latest.workno
-			ORDER BY lh2.last_at DESC, lh2.id DESC LIMIT 1
-		)
 		JOIN work w ON w.workno = lh.workno
 		LEFT JOIN track tr ON tr.id = lh.track_id
-		WHERE lh.user_id = ? AND %s
-		ORDER BY lh.last_at DESC, lh.id DESC
-		LIMIT ?
-	`, ageCond)
-
-	rows, err := s.store.DB().QueryContext(ctx, q, userID, userID, userID, limit)
+		WHERE lh.user_id = ?1 AND %s AND %s
+		ORDER BY %s
+		LIMIT ?3 OFFSET ?4
+	`, condition, localHistoryFilter, orderBy)
+	offset := (opts.Page - 1) * opts.PageSize
+	rows, err := s.store.DB().QueryContext(ctx, q, userID, opts.LocalFilter, opts.PageSize, offset)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read listening history: %w", err)
 	}
 	defer rows.Close()
 
@@ -405,7 +424,7 @@ func (s *Service) ListRecent(ctx context.Context, userID int64, ageMode string, 
 			&e.TrackID, &e.TrackName, &e.TrackDur,
 			&e.StartedAt, &e.LastAt, &e.Position, &e.Listened, &e.QueueCtx,
 		); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("scan listening history: %w", err)
 		}
 		out = append(out, e)
 	}
@@ -414,17 +433,69 @@ func (s *Service) ListRecent(ctx context.Context, userID int64, ageMode string, 
 
 // DeleteEntry deletes a single history session and runs VACUUM + WAL truncate (§9.6).
 func (s *Service) DeleteEntry(ctx context.Context, userID, entryID int64) error {
+	return s.deleteHistory(ctx, userID, entryID, BySession)
+}
+
+// DeleteWorkHistory removes all sessions and track positions for the work
+// identified by a session belonging to this user.
+func (s *Service) DeleteWorkHistory(ctx context.Context, userID, entryID int64) error {
+	return s.deleteHistory(ctx, userID, entryID, ByWork)
+}
+
+func (s *Service) deleteHistory(ctx context.Context, userID, entryID int64, grouping Grouping) (resultErr error) {
 	if userID <= 0 {
 		userID = 1
 	}
-	var wno string
-	var trackID sql.NullInt64
-	_ = s.store.DB().QueryRowContext(ctx, `SELECT workno, track_id FROM listen_history WHERE id = ? AND user_id = ?`, entryID, userID).Scan(&wno, &trackID)
-	if _, err := s.store.DB().ExecContext(ctx, `DELETE FROM listen_history WHERE id = ? AND user_id = ?`, entryID, userID); err != nil {
-		return err
+	tx, err := s.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin history deletion: %w", err)
 	}
-	if trackID.Valid {
-		_, _ = s.store.DB().ExecContext(ctx, `DELETE FROM play_position WHERE user_id = ? AND track_id = ?`, userID, trackID.Int64)
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			resultErr = errors.Join(resultErr, fmt.Errorf("roll back history deletion: %w", err))
+		}
+	}()
+
+	var workno string
+	var trackID sql.NullInt64
+	var lastAt int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT workno, track_id, last_at FROM listen_history WHERE id = ? AND user_id = ?
+	`, entryID, userID).Scan(&workno, &trackID, &lastAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("identify history entry: %w", err)
+	}
+
+	if grouping == ByWork {
+		_, err = tx.ExecContext(ctx, `DELETE FROM play_position
+			WHERE user_id = ? AND track_id IN (SELECT id FROM track WHERE workno = ?)`, userID, workno)
+	} else if trackID.Valid {
+		// Restored sessions can share a timestamp. Break ties by ID
+		// exactly as the recent works query does.
+		_, err = tx.ExecContext(ctx, `DELETE FROM play_position
+			WHERE user_id = ?1 AND track_id = ?2 AND (updated_at IS NULL OR updated_at <= ?3)
+			  AND NOT EXISTS (
+				SELECT 1 FROM listen_history
+				WHERE user_id = ?1 AND track_id = ?2 AND workno = ?4
+				  AND (last_at, id) > (?3, ?5)
+			  )`, userID, trackID.Int64, lastAt, workno, entryID)
+	}
+	if err != nil {
+		return fmt.Errorf("delete resume positions: %w", err)
+	}
+	if grouping == ByWork {
+		_, err = tx.ExecContext(ctx, "DELETE FROM listen_history WHERE user_id = ? AND workno = ?", userID, workno)
+	} else {
+		_, err = tx.ExecContext(ctx, "DELETE FROM listen_history WHERE user_id = ? AND id = ?", userID, entryID)
+	}
+	if err != nil {
+		return fmt.Errorf("delete listening history: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit history deletion: %w", err)
 	}
 	return s.store.VacuumAndTruncateWAL(ctx)
 }

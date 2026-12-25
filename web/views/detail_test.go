@@ -161,3 +161,27 @@ func TestDrawerHeaderShowsTranslationAndOriginal(t *testing.T) {
 		})
 	}
 }
+
+func TestDrawerShowsSiblingEditionsAndMaintainsOriginalChapterControls(t *testing.T) {
+	track := &db.Track{ID: 32, Chapters: []db.Chapter{{Title: "雨", Start: 0}, {Title: "海", Start: 15.5}}}
+	detail := &db.WorkDetail{
+		Work:                db.Work{Workno: "RJ123456", Title: "穏やかな雨"},
+		OtherEditionsJSON:   `[{"id":"120001","lang":"CHI_HANS"},{"source_id":"RJ120001"},{"id":120002,"lang":"ENG"}]`,
+		TranslationInfoJSON: `{"lang":"JPN"}`,
+		Tree: []*db.TrackTreeNode{{Name: "Vol.1", Type: "folder", RelPath: "Vol.1", Children: []*db.TrackTreeNode{
+			{Name: "01 雨.mp3", Type: "audio", Track: track},
+		}}},
+	}
+	doc := renderDrawerForNavigation(t, detail)
+	if doc.Find(".drawer-edition").Length() != 3 || doc.Find(".drawer-edition[disabled]").AttrOr("data-workno", "") != detail.Workno {
+		t.Fatal("missing current edition or duplicated sibling")
+	}
+	chapter := doc.Find(`[data-detail-chapter="15.5"]`)
+	if chapter.AttrOr("data-folder-rel", "") != "Vol.1" || chapter.AttrOr("data-track-id", "") != "32" ||
+		chapter.Find("[data-detail-name]").Text() != "海" || chapter.Next().AttrOr("data-copy-text", "") != "海" {
+		t.Fatal("chapter controls lost folder scope or original title")
+	}
+	if doc.Find("[data-detail-translate]").Length() != 1 || doc.Find("[data-action=playlist-add-work]").Length() != 1 {
+		t.Fatal("missing detail actions")
+	}
+}

@@ -106,9 +106,9 @@ func TestOnlineASMRoneBrowsesOnlyRequestedPage(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		if page == "1" && size == "40" {
+		if page == "1" && size == "30" {
 			fmt.Fprint(w, `{"works":[{"title":"Latest Online Work","id":100005,"source_id":"RJ100005","age_category_string":"general"}],
-				"pagination":{"currentPage":1,"pageSize":40,"totalCount":42}}`)
+				"pagination":{"currentPage":1,"pageSize":30,"totalCount":42}}`)
 			return
 		}
 		if page == "2" && size == "100" {
