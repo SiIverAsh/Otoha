@@ -3,6 +3,7 @@ package scrape
 import (
 	"context"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -157,5 +158,68 @@ func TestSaveLiveASMR18WorkSavesSelectedTracksWithoutProbing(t *testing.T) {
 	if detail.ASMR18SourceURL != pageURL || len(detail.Tracks) != 1 ||
 		detail.Tracks[0].RelPath != "ASMR18/part1.m3u8" || len(detail.Tracks[0].Chapters) != 1 {
 		t.Fatalf("unexpected saved source: %+v", detail)
+	}
+}
+
+func TestSaveLiveASMR18WorkRefreshesSignedPlaylistForExistingChapters(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	const pageURL = asmr18.BaseURL + "/allages/rj01784580/"
+	const apiURL = asmr18.BaseURL + "/wp-content/themes/ASMR18/api/play.php?v=RJ01784580"
+	const chapters = `<div id="chapter"><a data-value="0">Intro</a><a data-value="351">Second</a></div>`
+	const playlist = "RJ01784580.m3u8"
+	player := `<script>src='https://cdn3.cloudintech.net/file/RJ01784580/` + playlist + `'</script>`
+	var directory string
+	client := asmr18.NewWithTransport(metadataRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case pageURL:
+			return metadataHTTPResponse(req, http.StatusOK, "<h1>Work</h1>"+player+chapters), nil
+		case apiURL:
+			return metadataHTTPResponse(req, http.StatusOK, `{"u":"`+directory+`"}`), nil
+		default:
+			return nil, errors.New("unexpected media request")
+		}
+	}), 0)
+	ctx := t.Context()
+	workno, err := saveLiveASMR18Work(ctx, store, client, pageURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := store.GetRemoteWorkDetail(ctx, workno, 1, db.ASMR18Source)
+	if err != nil || len(initial.Tracks) != 2 || initial.Tracks[1].SourceTrackID == nil {
+		t.Fatalf("expected two chapters on the original stream: %+v, %v", initial, err)
+	}
+	player = `<video data-hls="MDg1NDg3MTBKUg" data-file="OHUzbS4wODU0ODcxMEpS"></video>`
+	var wantURL string
+	for _, directory = range []string{
+		"https://cdn3.cloudintech.net/s/test_-token/1900000000/RJ01784580/",
+		"https://hls.asmr18.fans/s/fresh_-token/1900000001/RJ01784580/",
+		"",
+	} {
+		_, err := saveLiveASMR18Work(ctx, store, client, pageURL)
+		if directory == "" {
+			if !errors.Is(err, ErrLiveWorkUnavailable) {
+				t.Fatalf("missing playback directory returned %v", err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		} else {
+			wantURL = directory + playlist
+		}
+		for _, original := range initial.Tracks {
+			track, err := store.ResolveTrack(ctx, original.ID)
+			if err != nil || track.StreamURL != wantURL || track.Title != original.Title ||
+				!reflect.DeepEqual(track.SourceTrackID, original.SourceTrackID) ||
+				!reflect.DeepEqual(track.StartSeconds, original.StartSeconds) {
+				t.Fatalf("chapter %d after refresh: %+v, %v", original.ID, track, err)
+			}
+		}
 	}
 }

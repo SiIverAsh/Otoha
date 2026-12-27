@@ -144,6 +144,11 @@ func (c *Client) get(ctx context.Context, raw string) ([]byte, error) {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		// net/http includes the full signed URL in transport errors.
+		var requestErr *url.Error
+		if signedDirectory.MatchString(raw) && errors.As(err, &requestErr) {
+			return nil, requestErr.Err
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -169,12 +174,13 @@ func (c *Client) get(ctx context.Context, raw string) ([]byte, error) {
 	return b, err
 }
 
-// Fetch preserves the original behavior of validating manifests and probing
-// duration. Bulk callers can omit that request with FetchWithOptions.
+// Fetch resolves the published playlists and probes their duration.
 func (c *Client) Fetch(ctx context.Context, raw string) (*Work, error) {
 	return c.FetchWithOptions(ctx, raw, FetchOptions{ProbeDuration: true})
 }
 
+// FetchWithOptions resolves all versions using one fresh directory per
+// work when the page uses the signed player.
 func (c *Client) FetchWithOptions(ctx context.Context, raw string, opts FetchOptions) (*Work, error) {
 	u, err := PageURL(raw)
 	if err != nil {
@@ -184,9 +190,19 @@ func (c *Client) FetchWithOptions(ctx context.Context, raw string, opts FetchOpt
 	if err != nil {
 		return nil, err
 	}
-	w, err := Parse(u, string(b))
+	page, err := parseWorkPage(u, string(b))
 	if err != nil {
 		return nil, err
+	}
+	w := &page.Work
+	if len(page.playlistFiles) > 0 {
+		base, err := c.playbackDirectory(ctx, w.Metadata.Workno)
+		if err != nil {
+			return nil, err
+		}
+		for i, file := range page.playlistFiles {
+			w.Tracks[i].URL = base + file
+		}
 	}
 	if !opts.ProbeDuration {
 		return w, nil
@@ -296,18 +312,26 @@ func unpack(s string) string {
 	})
 }
 
-var validMediaHost = regexp.MustCompile(`^cdn[0-9]+\.cloudintech\.net$`)
-
-// ValidMediaURL keeps imported playback sources on the site's public CDN.
-func ValidMediaURL(raw string) bool {
-	u, err := url.Parse(raw)
+// Parse reads a self-contained work page offline. For players that need
+// a signed directory, use Client.FetchWithOptions.
+func Parse(raw, html string) (*Work, error) {
+	page, err := parseWorkPage(raw, html)
 	if err != nil {
-		return false
+		return nil, err
 	}
-	return u.Scheme == "https" && u.User == nil && u.Port() == "" && validMediaHost.MatchString(u.Hostname()) && strings.HasPrefix(u.Path, "/file/") && strings.HasSuffix(u.Path, ".m3u8")
+	if len(page.playlistFiles) > 0 {
+		return nil, errors.New("ASMR18 signed player requires an online playback directory")
+	}
+	return &page.Work, nil
 }
 
-func Parse(raw, html string) (*Work, error) {
+type workPage struct {
+	Work
+	// Indexed by track so legacy URLs can coexist with signed players.
+	playlistFiles map[int]string
+}
+
+func parseWorkPage(raw, html string) (*workPage, error) {
 	canonical, err := PageURL(raw)
 	if err != nil {
 		return nil, err
@@ -359,7 +383,7 @@ func Parse(raw, html string) (*Work, error) {
 			m.Tags = append(m.Tags, name)
 		}
 	})
-	result := &Work{Metadata: m}
+	result := &workPage{Work: Work{Metadata: m}, playlistFiles: make(map[int]string)}
 	seen := map[string]bool{}
 	hasTabChapterLinks := false
 	// Each file tab contains its own player and chapter offsets.
@@ -367,18 +391,20 @@ func Parse(raw, html string) (*Work, error) {
 	if containers.Length() == 0 {
 		containers = doc.Selection
 	}
-	containers.Each(func(i int, s *goquery.Selection) {
-		body, _ := s.Html()
-		decoded := unpack(body)
-		var urls []string
-		for _, v := range mediaURL.FindAllString(decoded, -1) {
-			if ValidMediaURL(v) && !seen[v] {
-				seen[v] = true
-				urls = append(urls, v)
+	for i, s := range containers.EachIter() {
+		locations, needsDirectory, err := playerLocations(s, wno)
+		if err != nil {
+			return nil, err
+		}
+		unique := locations[:0]
+		for _, location := range locations {
+			if !seen[location] {
+				seen[location] = true
+				unique = append(unique, location)
 			}
 		}
-		if len(urls) == 0 {
-			return
+		if len(unique) == 0 {
+			continue
 		}
 		var chapters []Chapter
 		if s.Is(".tab_content") {
@@ -386,7 +412,7 @@ func Parse(raw, html string) (*Work, error) {
 			chapters = linkedChapters(content)
 			if len(chapters) > 0 {
 				hasTabChapterLinks = true
-			} else if len(urls) == 1 {
+			} else if len(unique) == 1 {
 				chapters = descriptionChapters(content)
 			}
 		}
@@ -398,10 +424,16 @@ func Parse(raw, html string) (*Work, error) {
 		if title == "" || title == wno {
 			title = m.Title
 		}
-		for j, v := range urls {
-			result.Tracks = append(result.Tracks, Track{Key: fmt.Sprintf("%s-%d", key, j+1), Title: title, URL: v, Chapters: chapters})
+		for j, location := range unique {
+			track := Track{Key: fmt.Sprintf("%s-%d", key, j+1), Title: title, Chapters: chapters}
+			if needsDirectory {
+				result.playlistFiles[len(result.Tracks)] = location
+			} else {
+				track.URL = location
+			}
+			result.Tracks = append(result.Tracks, track)
 		}
-	})
+	}
 	if len(result.Tracks) == 0 {
 		return nil, fmt.Errorf("ASMR18 no supported HLS source for %s", wno)
 	}

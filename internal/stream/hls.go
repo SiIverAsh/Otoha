@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -57,6 +58,14 @@ func rewriteHLSWithSegments(body, manifest, current, endpoint string) (string, [
 	if err != nil {
 		return "", nil, err
 	}
+	root, err := url.Parse(manifest)
+	if err != nil {
+		return "", nil, err
+	}
+	var workDirectory string
+	if strings.HasPrefix(root.Path, "/s/") || strings.HasPrefix(root.Path, "/file/") {
+		workDirectory = root.ResolveReference(&url.URL{Path: "."}).String()
+	}
 	rewrite := func(raw string) (string, *url.URL, error) {
 		ref, e := url.Parse(raw)
 		if e != nil {
@@ -67,7 +76,17 @@ func rewriteHLSWithSegments(body, manifest, current, endpoint string) (string, [
 		if e != nil {
 			return "", nil, e
 		}
-		return endpoint + "?hls=" + url.QueryEscape(absolute), resolved, nil
+		// A refresh can change the host and signature during playback.
+		// Keep the browser link relative to the stored manifest.
+		resource := absolute
+		if workDirectory != "" {
+			relative, ok := strings.CutPrefix(absolute, workDirectory)
+			if !ok {
+				return "", nil, fmt.Errorf("HLS resource outside work directory")
+			}
+			resource = "./" + relative
+		}
+		return endpoint + "?hls=" + url.QueryEscape(resource), resolved, nil
 	}
 
 	var segments []string
@@ -153,7 +172,13 @@ func newHLSSegmentClient(manifest string) func(*http.Transport) *http.Client {
 // ProxyHLS proxies an ASMR18 HLS playlist or media resource while reusing pooled
 // upstream connections and prefetching upcoming segments to prevent stalls.
 func ProxyHLS(w http.ResponseWriter, r *http.Request, manifest, proxy string) error {
-	return proxyHLS(w, r, manifest, proxy, defaultTransports, defaultHLSCache)
+	err := proxyHLS(w, r, manifest, proxy, defaultTransports, defaultHLSCache)
+	// Keep signed request URLs out of the handler's warning log.
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		return requestErr.Err
+	}
+	return err
 }
 
 func proxyHLS(

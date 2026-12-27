@@ -90,6 +90,49 @@ func TestHLSRejectsCrossOriginAndTraversal(t *testing.T) {
 	}
 }
 
+func TestSignedHLSResourcesFollowRefreshedDirectory(t *testing.T) {
+	const original = "https://cdn3.cloudintech.net/s/old-token/1900000000/RJ123456/"
+	const renewed = "https://hls.asmr18.fans/s/new-token/1900000020/RJ123456/"
+	const manifest = original + "master.m3u8"
+	const endpoint = "/api/stream/42"
+	check := func(link, want string) {
+		t.Helper()
+		local, err := url.Parse(link)
+		if err != nil || local.Path != endpoint || strings.Contains(link, "old-token") {
+			t.Fatalf("invalid local HLS link %q: %v", link, err)
+		}
+		target, err := ResolveHLSResource(renewed+"master.m3u8", local.Query().Get("hls"))
+		if err != nil || target.String() != renewed+want {
+			t.Fatalf("refreshed resource = %v, %v, want %s", target, err, renewed+want)
+		}
+	}
+	for _, source := range []string{manifest, "https://cdn3.cloudintech.net/file/RJ123456/master.m3u8"} {
+		master, err := rewriteHLS("#EXTM3U\nsub/audio.m3u8", source, source, endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(strings.TrimPrefix(master, "#EXTM3U\n"), "sub/audio.m3u8")
+	}
+
+	body := "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"../key.bin\"\na+b.ts?part=1"
+	media, segments, err := rewriteHLSWithSegments(body, manifest, original+"sub/audio.m3u8", endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segments) != 1 || segments[0] != original+"sub/a+b.ts?part=1" {
+		t.Fatalf("prefetch must retain the current absolute URL: %v", segments)
+	}
+	key := hlsURI.FindStringSubmatch(media)
+	if key == nil {
+		t.Fatal("missing rewritten key")
+	}
+	check(key[1], "key.bin")
+	check(strings.Split(media, "\n")[2], "sub/a+b.ts?part=1")
+	if _, err := rewriteHLS("#EXTM3U\n"+renewed+"other.ts", manifest, manifest, endpoint); err == nil {
+		t.Fatal("accepted an unrelated directory from the playlist")
+	}
+}
+
 func TestHLSReusesTransportAndPrefetchesUpcomingSegments(t *testing.T) {
 	seg1Body := bytes.Repeat([]byte("A"), 1024)
 	seg2Part1 := bytes.Repeat([]byte("B"), 512)
