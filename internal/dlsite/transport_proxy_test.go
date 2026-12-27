@@ -2,14 +2,19 @@ package dlsite
 
 import (
 	"net/http"
+	"runtime"
 	"testing"
 )
 
 func TestTransportUsesEnvironmentProxyWhenNoExplicitProxy(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Setenv("http_proxy", "")
+		t.Setenv("https_proxy", "")
+		t.Setenv("no_proxy", "")
+	}
+	t.Setenv("HTTP_PROXY", "")
 	t.Setenv("HTTPS_PROXY", "http://proxy.example:8080")
-	t.Setenv("https_proxy", "")
 	t.Setenv("NO_PROXY", "excluded.example")
-	t.Setenv("no_proxy", "")
 	transport, err := BuildHTTPTransport("")
 	if err != nil {
 		t.Fatal(err)
